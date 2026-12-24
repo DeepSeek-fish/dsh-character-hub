@@ -1,0 +1,56 @@
+{
+  "name": "dsh-character-hub",
+  "version": "0.2.0",
+  "description": "Character Hub for DeepSeek Harness: edit character personas and memory folders, and register them as Agent presets.",
+  "author": "lead",
+  "license": "MIT",
+  "homepage": "https://github.com/DeepSeek-fish/dsh-character-hub#readme",
+  "bugs": {
+    "url": "https://github.com/DeepSeek-fish/dsh-character-hub/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DeepSeek-fish/dsh-character-hub.git"
+  },
+  "type": "module",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "character",
+    "persona",
+    "memory",
+    "agent-preset"
+  ],
+  "engines": {
+    "dsh": "^0.3.0-rc.5"
+  },
+  "scripts": {
+    "test": "node --test tests/core.test.mjs"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": false,
+      "inject": []
+    }
+  }
+}
