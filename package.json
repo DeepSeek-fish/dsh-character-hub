@@ -1,6 +1,6 @@
 {
   "name": "dsh-character-hub",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Character Hub for DeepSeek Harness: edit character personas and memory folders, and register them as Agent presets.",
   "author": "lead",
   "license": "MIT",

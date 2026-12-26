@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { EventEmitter } from 'node:events';
-import { apply, buildImportPreview, ensureMemoryScaffold, ensureChineseThinkingRule } from '../index.js';
+import { apply, buildImportPreview, ensureChineseThinkingRule } from '../index.js';
 
 function tempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -112,7 +112,7 @@ function freshEnv(prefix, characters, options = {}) {
   return env;
 }
 
-test('buildImportPreview reads master-profile and appends memory + thinking rules', () => {
+test('buildImportPreview reads master-profile and appends thinking rules, not memory instructions', () => {
   const dir = tempDir('hub-import-');
   try {
     fs.writeFileSync(path.join(dir, 'master-profile.md'), '# 测试角色\n\n我是测试角色。');
@@ -120,7 +120,7 @@ test('buildImportPreview reads master-profile and appends memory + thinking rule
     const preview = buildImportPreview(dir);
     assert.equal(preview.sourceFile, 'master-profile.md');
     assert.equal(preview.name, path.basename(dir));
-    assert.match(preview.persona, /你的记忆目录是/);
+    assert.doesNotMatch(preview.persona, /你的记忆目录是|记忆卡\.md|日记\/YYYY-MM-DD|当天的事写进/);
     assert.match(preview.persona, /不写「草稿：」/);
     assert.match(preview.persona, /思考也用中文组织/);
     assert.match(preview.persona, /我是测试角色/);
@@ -136,20 +136,34 @@ test('buildImportPreview finds a *档案*.md file', () => {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('ensureMemoryScaffold creates eight chapters and never overwrites an existing card', () => {
-  const dir = tempDir('hub-scaffold-');
+test('saving a character records memoryDir but never creates or overwrites memory files', async () => {
+  const env = freshEnv('hub-no-memory-write-', []);
   try {
-    ensureMemoryScaffold(dir, '测试');
-    const card = fs.readFileSync(path.join(dir, '记忆卡.md'), 'utf8');
-    assert.equal((card.match(/^## /gm) || []).length, 8);
-    assert.match(card, /^## 二｜我是怎么说话的$/m);
-    assert.match(card, /^### 2\.1 我说话的方式$/m);
-    assert.match(card, /^### 2\.2 说话准则$/m);
-    assert.ok(fs.statSync(path.join(dir, '日记')).isDirectory());
-    fs.writeFileSync(path.join(dir, '记忆卡.md'), 'keep me');
-    ensureMemoryScaffold(dir, '另一个名字');
-    assert.equal(fs.readFileSync(path.join(dir, '记忆卡.md'), 'utf8'), 'keep me');
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    await apply(env.ctx, { dataFile: env.dataFile });
+    const h = env.handler();
+    const newMemory = path.join(env.root, 'new-memory');
+    const created = await request(h, 'POST', '/dsh-character-hub/api/save', JSON.stringify({
+      createOnly: true,
+      character: { id: 'three', name: '三号', persona: '人设三', memoryDir: newMemory },
+    }));
+    assert.equal(created.status, 200, created.text);
+    assert.equal(fs.existsSync(newMemory), false);
+
+    const existing = path.join(env.root, 'existing-memory');
+    fs.mkdirSync(path.join(existing, '日记'), { recursive: true });
+    fs.writeFileSync(path.join(existing, '记忆卡.md'), 'keep me');
+    fs.writeFileSync(path.join(existing, '日记', 'note.md'), 'keep diary');
+    const kept = await request(h, 'POST', '/dsh-character-hub/api/save', JSON.stringify({
+      createOnly: true,
+      character: { id: 'four', name: '四号', persona: '人设四', memoryDir: existing },
+    }));
+    assert.equal(kept.status, 200, kept.text);
+    assert.equal(fs.readFileSync(path.join(existing, '记忆卡.md'), 'utf8'), 'keep me');
+    assert.equal(fs.readFileSync(path.join(existing, '日记', 'note.md'), 'utf8'), 'keep diary');
+    const disk = JSON.parse(fs.readFileSync(env.dataFile, 'utf8')).characters;
+    assert.equal(disk.find((c) => c.id === 'three').memoryDir, newMemory);
+    assert.equal(disk.find((c) => c.id === 'four').memoryDir, existing);
+  } finally { await env.dispose(); fs.rmSync(env.root, { recursive: true, force: true }); }
 });
 
 test('concurrent saves are serialized and the registered preset matches the final disk state', async () => {
@@ -167,6 +181,9 @@ test('concurrent saves are serialized and the registered preset matches the fina
     assert.equal(record.definition.name, disk.name);
     assert.ok(record.definition.plugins[0].config.prefix.startsWith('v3'));
     assert.match(record.definition.plugins[0].config.prefix, /思考也用中文组织/);
+    if (process.platform === 'win32') {
+      assert.ok(record.definition.plugins.some((plugin) => plugin.name === '@deepseek-ai/dsh-tool-pwsh'));
+    }
   } finally { await env.dispose(); fs.rmSync(env.root, { recursive: true, force: true }); }
 });
 
@@ -186,21 +203,22 @@ test('createOnly refuses an existing id instead of overwriting it', async () => 
   } finally { await env.dispose(); fs.rmSync(env.root, { recursive: true, force: true }); }
 });
 
-test('UTF-8 bodies split into one-byte chunks arrive intact; empty memoryDir gets the default path and placeholder replaced', async () => {
+test('UTF-8 bodies split into one-byte chunks arrive intact; empty memoryDir gets the default path without creating memory files', async () => {
   const env = freshEnv('hub-chunks-', []);
   try {
     await apply(env.ctx, { dataFile: env.dataFile });
-    const body = JSON.stringify({ createOnly: true, character: { id: 'two', name: '二号', persona: '甲乙丙丁（填你的记忆目录）', memoryDir: '' } });
+    const body = JSON.stringify({ createOnly: true, character: { id: 'two', name: '二号', persona: '甲乙丙丁', memoryDir: '' } });
     const r = await request(env.handler(), 'POST', '/dsh-character-hub/api/save', body, 1);
     assert.equal(r.status, 200, r.text);
     const saved = JSON.parse(fs.readFileSync(env.dataFile, 'utf8')).characters[0];
     assert.equal(saved.name, '二号');
     const expectedDir = path.join(env.root, 'memory', 'two');
     assert.equal(saved.memoryDir, expectedDir);
-    assert.ok(saved.persona.startsWith('甲乙丙丁' + expectedDir));
+    assert.ok(saved.persona.startsWith('甲乙丙丁'));
+    assert.doesNotMatch(saved.persona, /你的记忆目录是|记忆卡\.md|日记\/YYYY-MM-DD|当天的事写进/);
     assert.match(saved.persona, /思考也用中文组织/);
     assert.equal((saved.persona.match(/思考也用中文组织/g) || []).length, 1);
-    assert.ok(fs.existsSync(path.join(expectedDir, '记忆卡.md')));
+    assert.equal(fs.existsSync(expectedDir), false);
   } finally { await env.dispose(); fs.rmSync(env.root, { recursive: true, force: true }); }
 });
 

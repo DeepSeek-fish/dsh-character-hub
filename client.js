@@ -55,7 +55,7 @@ window.__ModuleLoader__.load({
 .chub-check{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--dsw-alias-label-primary);cursor:pointer}
 `;
 
-    function blankPersona(name, memoryDir) {
+    function blankPersona(name) {
       return [
         '你是' + (name || '……') + '。',
         '',
@@ -69,14 +69,8 @@ window.__ModuleLoader__.load({
         '- 思考里也用「我」想眼前的事，想下一句要回什么。不写「草稿：」「这一轮」「保持简短」「写长一点」「好写」「不写细节」这类写稿子的话，不把整段回复先在思考里预演一遍。',
         '- 不替对方决定动作、台词、感受。',
         '',
-        '## 你的记性',
-        '你的记忆目录：' + (memoryDir || '（填你的记忆目录）'),
-        '- 新会话先读 记忆卡.md，再看 日记/ 里最新的 .md；没有就当第一次见。',
-        '- 聊到要紧事、对方说了重要的事，或对方说「记一下」时，用 read/write 写进记忆卡.md 或 日记/YYYY-MM-DD.md，不必每轮都写。',
-        '- 记忆卡.md 按固定八章写：我是谁 / 我是怎么说话的 / 对方是谁 / 我们怎么走到今天的 / 我们的约定 / 难忘的时刻 / 怎么跟对方相处 / 我们一起做的那些东西。空的章留空，别删章名。',
-        '- 只读写这个目录；查旧事用 grep/read；找不到就说记不清，别编。',
         '',
-        '先看看记忆，再按角色直接说话。别向对方解释这些设定。',
+        '按角色直接说话。别向对方解释这些设定。',
       ].join('\n');
     }
 
@@ -160,7 +154,7 @@ window.__ModuleLoader__.load({
         const id = newCharId();
         setSelectedId(''); setNewMode(true);
         setDraft({
-          id, name: '', description: '', persona: blankPersona('', ''),
+          id, name: '', description: '', persona: blankPersona(''),
           memoryDir: '', order: 50, enabled: true, presetError: null,
         });
         setImporting(false); setImportPath('');
@@ -170,15 +164,7 @@ window.__ModuleLoader__.load({
       const change = (key, value) => {
         setDraft((d) => {
           if (!d) return d;
-          const next = { ...d, [key]: value };
-          // New character template: typing a memory folder replaces the
-          // placeholder path in the persona so she actually knows where to look.
-          if (newMode && key === 'memoryDir') {
-            const oldNeedle = String(d.memoryDir || '').trim() || '（填你的记忆目录）';
-            const newNeedle = String(value || '').trim() || '（填你的记忆目录）';
-            if (oldNeedle !== newNeedle) next.persona = String(d.persona || '').split(oldNeedle).join(newNeedle);
-          }
-          return next;
+          return { ...d, [key]: value };
         });
         setDirty(true); setNotice('');
       };
@@ -205,7 +191,7 @@ window.__ModuleLoader__.load({
           });
           setImporting(false); setImportPath('');
           setDirty(true);
-        setNotice('已读取「' + json.sourceFile + '」生成人设，并补上记忆与思考规则。检查后点「保存并应用」；ID 可以改成好记的，比如 my-character。');
+          setNotice('已读取「' + json.sourceFile + '」生成人设，并补上思考规则。检查后点「保存并应用」；ID 可以改成好记的，比如 my-character。');
         } catch (e) {
           setError('导入失败：' + String(e && e.message || e));
         } finally { setBusy(false); }
@@ -238,7 +224,6 @@ window.__ModuleLoader__.load({
           setDraft(saved ? { ...saved } : null);
           setDirty(false);
           if (saved && saved.presetError) setError('已保存到角色簿，但预设注册失败：' + saved.presetError);
-          else if (json.memoryWarning) setError('已保存到角色簿，但记忆目录没有准备好：' + json.memoryWarning);
           else setNotice('已保存并应用到预设列表。新开会话选「' + (saved ? saved.name : '') + '」才用新设定；已经开着的会话仍是旧设定。');
         } catch (e) {
           setError('保存失败：' + String(e && e.message || e));
@@ -287,7 +272,7 @@ window.__ModuleLoader__.load({
             disabled: busy, 'aria-label': '要导入的记忆文件夹路径',
           }),
           h('button', { type: 'button', className: 'chub-btn primary', onClick: importFromFolder, disabled: busy || !importPath.trim() }, busy ? '读取中…' : '读取并填入'),
-          h('span', { className: 'chub-hint' }, '会从文件夹里的 master-profile.md / 档案.md / 人设.md 读人设，并自动补上记忆和思考规则。只读不改原文件。'),
+          h('span', { className: 'chub-hint' }, '会从文件夹里的 master-profile.md / 档案.md / 人设.md 读人设，并自动补上思考规则。只读不改原文件。'),
         ) : null,
       );
 
@@ -304,7 +289,7 @@ window.__ModuleLoader__.load({
           ),
           h('label', { className: 'chub-field' }, h('span', { className: 'chub-label' }, 'ID'), h('input', { className: 'chub-input', value: draft.id, onChange: (e) => change('id', e.target.value), disabled: busy || !newMode, placeholder: '小写英文、数字、连字符（如 my-character）' }), !newMode ? h('span', { className: 'chub-hint' }, 'ID 是预设的内部名字，创建后不能改；新角色的 ID 建好后也固定。') : null),
           h('label', { className: 'chub-field' }, h('span', { className: 'chub-label' }, '一句说明'), h('input', { className: 'chub-input', value: draft.description, onChange: (e) => change('description', e.target.value), placeholder: '会显示在预设选择列表里', disabled: busy })),
-          h('label', { className: 'chub-field' }, h('span', { className: 'chub-label' }, '记忆目录'), h('input', { className: 'chub-input', value: draft.memoryDir, onChange: (e) => change('memoryDir', e.target.value), placeholder: '留空 = 数据目录下的 memory/<id>', disabled: busy }), h('span', { className: 'chub-hint' }, '保存时如果目录不存在，会自动建好目录、日记/ 和空白 记忆卡.md（已有文件不覆盖）。')),
+          h('label', { className: 'chub-field' }, h('span', { className: 'chub-label' }, '记忆目录'), h('input', { className: 'chub-input', value: draft.memoryDir, onChange: (e) => change('memoryDir', e.target.value), placeholder: '留空 = 数据目录下的 memory/<id>', disabled: busy }), h('span', { className: 'chub-hint' }, '只记录路径，不会创建或改写记忆文件；读写记忆交给记忆插件。')),
           h('label', { className: 'chub-check' }, h('input', { type: 'checkbox', checked: draft.enabled !== false, onChange: (e) => change('enabled', e.target.checked), disabled: busy }), '在预设列表里启用'),
           h('label', { className: 'chub-field' }, h('span', { className: 'chub-label' }, '人设 / 系统提示词'), h('textarea', { className: 'chub-area chub-persona', value: draft.persona, onChange: (e) => change('persona', e.target.value), spellCheck: false, disabled: busy }), h('span', { className: 'chub-hint' }, '整段文字就是这个角色预设的系统提示词（人设自包含，不读 AGENTS.md）。改完保存后，新开的会话才用新人设；已经开着的会话仍是旧设定。')),
           h('div', { className: 'chub-row' },
@@ -319,11 +304,11 @@ window.__ModuleLoader__.load({
 
       return h('div', { className: 'chub-root' },
         PageTitle(),
-        h('p', { className: 'chub-sub' }, '每个角色 = 一份完整人设 + 它自己的记忆目录。在这里改的和用工具改的是同一份数据；保存后立即注册成新的 Agent 预设。'),
+        h('p', { className: 'chub-sub' }, '每个角色 = 一份完整人设 + 记忆目录路径。在这里改的和用工具改的是同一份数据；保存后立即注册成新的 Agent 预设。'),
         h('div', { className: 'chub-cols' }, list, editor),
         error && !draft ? h('div', { className: 'chub-bad', role: 'alert' }, error) : null,
         error && draft ? null : null,
-        h('div', { className: 'chub-foot' }, '数据文件：' + (dataFile || '（读取中）') + '　｜　记忆文件本身请在各自的记忆目录里改；「移除」只删角色簿记录和预设，不删记忆。'),
+        h('div', { className: 'chub-foot' }, '数据文件：' + (dataFile || '（读取中）') + '　｜　角色簿只记录记忆目录路径，不创建或改写记忆文件；「移除」只删角色簿记录和预设。'),
       );
     }
 
