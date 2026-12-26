@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { EventEmitter } from 'node:events';
-import { apply, buildImportPreview, ensureMemoryScaffold, ensureChineseThinkingRule } from '../index.js';
+import { apply, buildImportPreview, ensureMemoryScaffold, ensureChineseThinkingRule, applyMemoryModeToPersona } from '../index.js';
 
 function tempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -112,7 +112,7 @@ function freshEnv(prefix, characters, options = {}) {
   return env;
 }
 
-test('buildImportPreview reads master-profile and appends memory + thinking rules', () => {
+test('buildImportPreview reads master-profile and appends memory + thinking rules by default', () => {
   const dir = tempDir('hub-import-');
   try {
     fs.writeFileSync(path.join(dir, 'master-profile.md'), '# 测试角色\n\n我是测试角色。');
@@ -120,6 +120,7 @@ test('buildImportPreview reads master-profile and appends memory + thinking rule
     const preview = buildImportPreview(dir);
     assert.equal(preview.sourceFile, 'master-profile.md');
     assert.equal(preview.name, path.basename(dir));
+    assert.equal(preview.memoryMode, 'self');
     assert.match(preview.persona, /你的记忆目录是/);
     assert.match(preview.persona, /不写「草稿：」/);
     assert.match(preview.persona, /思考也用中文组织/);
@@ -133,6 +134,20 @@ test('buildImportPreview finds a *档案*.md file', () => {
     fs.writeFileSync(path.join(dir, '角色-档案.md'), '我是测试角色。');
     fs.writeFileSync(path.join(dir, '记忆卡.md'), '我的记忆卡');
     assert.equal(buildImportPreview(dir).sourceFile, '角色-档案.md');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('buildImportPreview in xingxi mode omits self-memory instructions and only adds thinking rules', () => {
+  const dir = tempDir('hub-import-xingxi-');
+  try {
+    fs.writeFileSync(path.join(dir, 'master-profile.md'), '# 测试角色\n\n我是测试角色。\n');
+    const preview = buildImportPreview(dir, 'xingxi');
+    assert.equal(preview.memoryMode, 'xingxi');
+    assert.doesNotMatch(preview.persona, /你的记忆目录是|你的记性|先看看记忆|记忆卡\.md|当天的事写进/);
+    assert.match(preview.persona, /不写「草稿：」/);
+    assert.match(preview.persona, /思考也用中文组织/);
+    assert.match(preview.persona, /我是测试角色/);
+    assert.throws(() => buildImportPreview(dir, 'invalid-mode'), /记忆方式只能是/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -167,6 +182,119 @@ test('concurrent saves are serialized and the registered preset matches the fina
     assert.equal(record.definition.name, disk.name);
     assert.ok(record.definition.plugins[0].config.prefix.startsWith('v3'));
     assert.match(record.definition.plugins[0].config.prefix, /思考也用中文组织/);
+    assert.match(record.definition.plugins[0].config.prefix, /你的记忆目录是/);
+    assert.ok(!record.definition.plugins.some((plugin) => plugin.name === '@deepseek-ai/dsh-tool-pwsh'));
+  } finally { await env.dispose(); fs.rmSync(env.root, { recursive: true, force: true }); }
+});
+
+test('missing memoryMode defaults to self and only enablePwsh adds the Windows PowerShell tool', async () => {
+  const env = freshEnv('hub-default-self-', [char('one', '一号', '旧角色人设', path.join(os.tmpdir(), 'hub-default-self-mem'))]);
+  try {
+    await apply(env.ctx, { dataFile: env.dataFile });
+    const state = await request(env.handler(), 'GET', '/dsh-character-hub/api/state');
+    const stateJson = JSON.parse(state.text);
+    assert.equal(stateJson.defaultMemoryMode, 'self');
+    assert.equal(stateJson.characters[0].memoryMode, 'self');
+    assert.match(stateJson.characters[0].persona, /你的记忆目录是/);
+    const record = env.registered.get('one');
+    assert.ok(!record.definition.plugins.some((plugin) => plugin.name === '@deepseek-ai/dsh-tool-pwsh'));
+
+    const env2 = freshEnv('hub-enable-pwsh-', [char('two', '二号', '人设二', path.join(os.tmpdir(), 'hub-enable-pwsh-mem'))]);
+    try {
+      await apply(env2.ctx, { dataFile: env2.dataFile, enablePwsh: true, defaultMemoryMode: 'xingxi' });
+      const rec2 = env2.registered.get('two');
+      const hasPwsh = rec2.definition.plugins.some((plugin) => plugin.name === '@deepseek-ai/dsh-tool-pwsh');
+      assert.equal(hasPwsh, process.platform === 'win32');
+      assert.doesNotMatch(rec2.definition.plugins[0].config.prefix, /你的记忆目录是|当天的事写进/);
+      const state2 = JSON.parse((await request(env2.handler(), 'GET', '/dsh-character-hub/api/state')).text);
+      assert.equal(state2.defaultMemoryMode, 'xingxi');
+      assert.equal(state2.characters[0].memoryMode, 'xingxi');
+    } finally { await env2.dispose(); fs.rmSync(env2.root, { recursive: true, force: true }); }
+  } finally { await env.dispose(); fs.rmSync(env.root, { recursive: true, force: true }); }
+});
+
+test('xingxi characters store a path, strip known auto-memory blocks, and never create memory files', async () => {
+  const env = freshEnv('hub-xingxi-', []);
+  try {
+    await apply(env.ctx, { dataFile: env.dataFile });
+    const h = env.handler();
+    const oldMemoryDir = path.join(env.root, 'old-mem');
+    const oldPersona = applyMemoryModeToPersona('人设正文。', 'self', oldMemoryDir);
+    const newMemoryDir = path.join(env.root, 'external-mem');
+    fs.mkdirSync(path.join(newMemoryDir, '日记'), { recursive: true });
+    fs.writeFileSync(path.join(newMemoryDir, '记忆卡.md'), '星汐写的卡');
+    fs.writeFileSync(path.join(newMemoryDir, '日记', 'note.md'), '星汐写的日记');
+    const r = await request(h, 'POST', '/dsh-character-hub/api/save', JSON.stringify({
+      createOnly: true,
+      character: { id: 'star', name: '星角', persona: oldPersona, memoryDir: newMemoryDir, memoryMode: 'xingxi' },
+    }));
+    assert.equal(r.status, 200, r.text);
+    const saved = JSON.parse(fs.readFileSync(env.dataFile, 'utf8')).characters[0];
+    assert.equal(saved.memoryMode, 'xingxi');
+    assert.equal(saved.memoryDir, newMemoryDir);
+    assert.equal(saved.persona.includes('人设正文。'), true);
+    assert.doesNotMatch(saved.persona, /你的记忆目录是|你的记性|先看看记忆|当天的事写进|记忆卡\.md/);
+    assert.match(saved.persona, /不写「草稿：」/);
+    assert.equal(fs.readFileSync(path.join(newMemoryDir, '记忆卡.md'), 'utf8'), '星汐写的卡');
+    assert.equal(fs.readFileSync(path.join(newMemoryDir, '日记', 'note.md'), 'utf8'), '星汐写的日记');
+    const missingDir = path.join(env.root, 'not-created');
+    const r2 = await request(h, 'POST', '/dsh-character-hub/api/save', JSON.stringify({
+      createOnly: true,
+      character: { id: 'star2', name: '星角二', persona: '另一份人设', memoryDir: missingDir, memoryMode: 'xingxi' },
+    }));
+    assert.equal(r2.status, 200, r2.text);
+    assert.equal(fs.existsSync(missingDir), false);
+    const rec = env.registered.get('star2');
+    assert.doesNotMatch(rec.definition.plugins[0].config.prefix, /你的记忆目录是|当天的事写进/);
+    assert.match(rec.definition.plugins[0].config.prefix, /另一份人设/);
+    const bad = await request(h, 'POST', '/dsh-character-hub/api/save', JSON.stringify({
+      character: { id: 'bad', name: '坏', persona: 'p', memoryDir: path.join(env.root, 'm'), memoryMode: 'unknown' },
+    }));
+    assert.equal(bad.status, 400);
+    assert.match(bad.text, /记忆方式只能是/);
+  } finally { await env.dispose(); fs.rmSync(env.root, { recursive: true, force: true }); }
+});
+
+test('changing only memoryMode re-registers the preset and switching back to self prepares missing files without overwriting', async () => {
+  const env = freshEnv('hub-switch-', []);
+  try {
+    await apply(env.ctx, { dataFile: env.dataFile });
+    const h = env.handler();
+    const memDir = path.join(env.root, 'switch-mem');
+    const first = await request(h, 'POST', '/dsh-character-hub/api/save', JSON.stringify({
+      createOnly: true,
+      character: { id: 'mode', name: '模式', persona: '稳定人设', memoryDir: memDir, memoryMode: 'self' },
+    }));
+    assert.equal(first.status, 200, first.text);
+    const before = env.registered.get('mode').definition;
+    const toX = await request(h, 'POST', '/dsh-character-hub/api/save', JSON.stringify({
+      character: { id: 'mode', memoryMode: 'xingxi' },
+    }));
+    assert.equal(toX.status, 200, toX.text);
+    const jsonX = JSON.parse(toX.text);
+    assert.equal(jsonX.modeChanged, true);
+    assert.equal(jsonX.previousMode, 'self');
+    const afterX = env.registered.get('mode').definition;
+    assert.notEqual(afterX, before);
+    assert.doesNotMatch(afterX.plugins[0].config.prefix, /你的记忆目录是|当天的事写进/);
+    assert.match(afterX.plugins[0].config.prefix, /稳定人设/);
+    assert.ok(fs.existsSync(path.join(memDir, '记忆卡.md')));
+    assert.match(fs.readFileSync(path.join(memDir, '记忆卡.md'), 'utf8'), /我是谁/);
+
+    fs.writeFileSync(path.join(memDir, '记忆卡.md'), '我改过的卡');
+    fs.writeFileSync(path.join(memDir, '日记', '2026-01-01.md'), '我的日记');
+    const back = await request(h, 'POST', '/dsh-character-hub/api/save', JSON.stringify({
+      character: { id: 'mode', memoryMode: 'self' },
+    }));
+    assert.equal(back.status, 200, back.text);
+    const jsonSelf = JSON.parse(back.text);
+    assert.equal(jsonSelf.modeChanged, true);
+    assert.equal(jsonSelf.previousMode, 'xingxi');
+    assert.equal(fs.readFileSync(path.join(memDir, '记忆卡.md'), 'utf8'), '我改过的卡');
+    assert.equal(fs.readFileSync(path.join(memDir, '日记', '2026-01-01.md'), 'utf8'), '我的日记');
+    const afterSelf = env.registered.get('mode').definition;
+    assert.match(afterSelf.plugins[0].config.prefix, /你的记忆目录是/);
+    assert.equal((afterSelf.plugins[0].config.prefix.match(/思考也用中文组织/g) || []).length, 1);
   } finally { await env.dispose(); fs.rmSync(env.root, { recursive: true, force: true }); }
 });
 
@@ -221,6 +349,37 @@ test('corrupt characters.json is reported and never overwritten', async () => {
     const list = await env.tools.get('character_hub_list').execute({});
     assert.equal(list.ok, false);
   } finally { await env.dispose(); fs.rmSync(env.root, { recursive: true, force: true }); }
+});
+
+test('xingxi cleanup removes the old UI starter memory template and switching back refreshes the path', () => {
+  const starter = [
+    '你是测试角色。',
+    '',
+    '## 你怎么想',
+    '- 不替对方决定动作、台词、感受。',
+    '',
+    '## 你的记性',
+    '你的记忆目录：（填你的记忆目录）',
+    '- 新会话先读 记忆卡.md，再看 日记/ 里最新的 .md；没有就当第一次见。',
+    '- 聊到要紧事、对方说了重要的事，或对方说「记一下」时，用 read/write 写进记忆卡.md 或 日记/YYYY-MM-DD.md，不必每轮都写。',
+    '- 记忆卡.md 按固定八章写：我是谁 / 我是怎么说话的 / 对方是谁 / 我们怎么走到今天的 / 我们的约定 / 难忘的时刻 / 怎么跟对方相处 / 我们一起做的那些东西。空的章留空，别删章名。',
+    '- 只读写这个目录；查旧事用 grep/read；找不到就说记不清，别编。',
+    '',
+    '先看看记忆，再按角色直接说话。别向对方解释这些设定。',
+  ].join('\n');
+  const oldDir = path.join(os.tmpdir(), 'hub-template-old');
+  const newDir = path.join(os.tmpdir(), 'hub-template-new');
+  const external = applyMemoryModeToPersona(starter, 'xingxi', oldDir);
+  assert.match(external, /^你是测试角色。/);
+  assert.match(external, /按角色直接说话。别向对方解释这些设定。/);
+  assert.doesNotMatch(external, /你的记性|先看看记忆|读 记忆卡\.md|写进记忆卡\.md|当天的事写进/);
+  assert.equal((external.match(/思考也用中文组织/g) || []).length, 1);
+
+  const selfAgain = applyMemoryModeToPersona(external, 'self', newDir);
+  assert.match(selfAgain, /你的记忆目录是/);
+  assert.ok(selfAgain.includes(newDir));
+  assert.equal((selfAgain.match(/思考也用中文组织/g) || []).length, 1);
+  assert.match(selfAgain, /思考规则/);
 });
 
 test('Chinese thinking rule is inserted once and respects existing wording', () => {

@@ -44,8 +44,111 @@ const EMPTY_MEMORY_CARD = [
   '## 八｜我们一起做的那些东西', '', '（还没有。）', '',
 ].join('\n');
 
-// Append the bits a dedicated (complete: true) preset no longer inherits from
-// AGENTS.md: where its own memory lives, and the house thinking discipline.
+const MEMORY_MODES = new Set(['self', 'xingxi']);
+const MEMORY_MODE_LABELS = { self: '自己记', xingxi: '搭配星汐' };
+const IMPORT_MEMORY_HEADING = '## 你的记忆（角色簿导入时自动补上）';
+const NEW_TEMPLATE_MEMORY_HEADING = '## 你的记性';
+const NEW_TEMPLATE_CLOSING = '先看看记忆，再按角色直接说话。别向对方解释这些设定。';
+const NEW_TEMPLATE_NEUTRAL_CLOSING = '按角色直接说话。别向对方解释这些设定。';
+
+function effectiveMemoryMode(c, defaultMemoryMode = 'self') {
+  return c && MEMORY_MODES.has(c.memoryMode) ? c.memoryMode : defaultMemoryMode;
+}
+
+function memoryModeLabel(mode) {
+  return MEMORY_MODE_LABELS[mode] || MEMORY_MODE_LABELS.self;
+}
+
+function importMemoryBlock(memoryDir) {
+  return '---\n\n'
+    + IMPORT_MEMORY_HEADING + '\n'
+    + `你的记忆目录是 ${memoryDir}。\n`
+    + '- 每次新会话先用文件工具读这个目录里的 记忆卡.md，再看 日记/ 里按文件名最新的几篇；如果目录里有 交接条.md，也先读。\n'
+    + '- 当天的事写进 日记/YYYY-MM-DD.md（没有就新建）；重要的人、事、约定更新到 记忆卡.md；人设里提到的其他说明文件（比如 场景怎么写.md）照人设里说的按需读。\n'
+    + '- 记忆卡.md 按固定八章写：我是谁 / 我是怎么说话的 / 对方是谁 / 我们怎么走到今天的 / 我们的约定 / 难忘的时刻 / 怎么跟对方相处 / 我们一起做的那些东西。没内容的章留空，别删章名。\n'
+    + '- 你自己的记忆写在自己的目录里；不要改别的角色目录或记忆系统的内部文件。找不到就说不记得，别编。';
+}
+
+// Remove only the memory sections Character Hub itself knows how to generate.
+// Hand-written persona text and the independent thinking section are preserved.
+function stripAutoMemoryBlocks(text) {
+  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+
+  // 0.2.0 UI starter template: "## 你的记性" ... closing line.
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].trim() !== NEW_TEMPLATE_MEMORY_HEADING) continue;
+    let end = i + 1;
+    while (end < lines.length && !/^## /.test(lines[end])) end++;
+    let close = -1;
+    for (let j = i + 1; j < end; j++) {
+      if (lines[j].trim() === NEW_TEMPLATE_CLOSING) { close = j; break; }
+    }
+    if (close < 0) continue;
+    if (i + 1 >= lines.length || !/^你的记忆目录[:：]/.test(lines[i + 1].trim())) continue;
+    lines.splice(i, close - i + 1, NEW_TEMPLATE_NEUTRAL_CLOSING);
+  }
+
+  // 0.2.0 import scaffold: "## 你的记忆（角色簿导入时自动补上）".
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i].trim() !== IMPORT_MEMORY_HEADING) continue;
+    if (i + 1 >= lines.length || !/^你的记忆目录是\s/.test(lines[i + 1].trim())) continue;
+    let end = i + 1;
+    while (end < lines.length && !/^## /.test(lines[end])) end++;
+    let start = i;
+    let k = i - 1;
+    while (k >= 0 && lines[k].trim() === '') k--;
+    if (k >= 0 && lines[k].trim() === '---') start = k;
+    lines.splice(start, end - start);
+    if (start > 0 && start < lines.length && /^## /.test(lines[start]) && lines[start - 1].trim() !== '') {
+      lines.splice(start, 0, '');
+    }
+    i = Math.min(i, start);
+  }
+
+  return lines.join('\n').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+// Keep the generated memory path in sync with memoryDir when a self-managed
+// character is re-saved after the folder changes.
+function refreshGeneratedMemoryPath(text, memoryDir) {
+  const lines = String(text || '').replace(/（填你的记忆目录）/g, memoryDir).replace(/\r\n?/g, '\n').split('\n');
+  let section = '';
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (/^## /.test(line)) {
+      section = line === IMPORT_MEMORY_HEADING || line === NEW_TEMPLATE_MEMORY_HEADING ? line : '';
+      continue;
+    }
+    if (section === IMPORT_MEMORY_HEADING && /^你的记忆目录是\s/.test(line)) {
+      lines[i] = `你的记忆目录是 ${memoryDir}。`;
+      section = '';
+    } else if (section === NEW_TEMPLATE_MEMORY_HEADING && /^你的记忆目录[:：]/.test(line)) {
+      lines[i] = `你的记忆目录：${memoryDir}`;
+      section = '';
+    }
+  }
+  return lines.join('\n');
+}
+
+function withThinkingScaffold(text) {
+  let out = String(text || '').trim();
+  if (!out.includes('不写「草稿：」')) {
+    out += '\n\n## 思考规则（角色簿自动补上）\n'
+      + '- 思考也用这个角色的第一人称和口吻直接想，不写「她回应」「这一轮」这种作者旁白。\n'
+      + '- 不写「草稿：」，不在思考里预演整段正文，不写「保持简短」「写长一点」「好写」「不好写」「这一轮」「按规则」这类写作安排或审查口吻的话。\n'
+      + '- 不替对方决定动作、台词、感受。碰到不想写的内容就跳过，不在思考里反复谈判。\n';
+  }
+  return ensureChineseThinkingRule(out);
+}
+
+export function applyMemoryModeToPersona(text, memoryMode, memoryDir) {
+  if (memoryMode === 'xingxi') return withThinkingScaffold(stripAutoMemoryBlocks(text));
+  return withRoleScaffold(text, memoryDir);
+}
+
+// Append the bits a dedicated (complete: true) preset does not get from the
+// default persona: where a self-managed character's memory lives and the
+// house thinking discipline. External-memory characters only get the latter.
 const CHINESE_THINKING_RULE = '- 思考也用中文组织；必要的路径、代码、工具名保留原文。';
 const CHINESE_THINKING_RE = /用中文思考|(?:思考|想事情|想事|推理|心里想)[^\n。；]{0,80}(?:用中文|中文写|中文想|中文组织)/;
 
@@ -69,17 +172,12 @@ export function ensureChineseThinkingRule(text) {
 }
 
 function withRoleScaffold(text, memoryDir) {
-  let out = String(text || '').trim();
+  let out = refreshGeneratedMemoryPath(String(text || '').trim(), memoryDir).trim();
   if (!/你的记忆目录|记忆目录是/.test(out)) {
-    out += '\n\n---\n\n## 你的记忆（角色簿导入时自动补上）\n'
-      + `你的记忆目录是 ${memoryDir}。\n`
-      + '- 每次新会话先用文件工具读这个目录里的 记忆卡.md，再看 日记/ 里按文件名最新的几篇；如果目录里有 交接条.md，也先读。\n'
-      + '- 当天的事写进 日记/YYYY-MM-DD.md（没有就新建）；重要的人、事、约定更新到 记忆卡.md；人设里提到的其他说明文件（比如 场景怎么写.md）照人设里说的按需读。\n'
-      + '- 记忆卡.md 按固定八章写：我是谁 / 我是怎么说话的 / 对方是谁 / 我们怎么走到今天的 / 我们的约定 / 难忘的时刻 / 怎么跟对方相处 / 我们一起做的那些东西。没内容的章留空，别删章名。\n'
-      + '- 你自己的记忆写在自己的目录里；不要改别的角色目录或记忆系统的内部文件。找不到就说不记得，别编。\n';
+    out += '\n\n' + importMemoryBlock(memoryDir);
   }
   if (!out.includes('不写「草稿：」')) {
-    out += '\n## 思考规则（角色簿自动补上）\n'
+    out += '\n\n## 思考规则（角色簿自动补上）\n'
       + '- 思考也用这个角色的第一人称和口吻直接想，不写「她回应」「这一轮」这种作者旁白。\n'
       + '- 不写「草稿：」，不在思考里预演整段正文，不写「保持简短」「写长一点」「好写」「不好写」「这一轮」「按规则」这类写作安排或审查口吻的话。\n'
       + '- 不替对方决定动作、台词、感受。碰到不想写的内容就跳过，不在思考里反复谈判。\n';
@@ -89,11 +187,13 @@ function withRoleScaffold(text, memoryDir) {
 
 // Read an existing memory folder's persona file and return an importable draft.
 // The original files are only read; everything happens in memory until saved.
-export function buildImportPreview(memoryDirRaw) {
+export function buildImportPreview(memoryDirRaw, memoryModeRaw = 'self') {
   const memoryDir = resolve(String(memoryDirRaw || '').trim());
   if (!memoryDirRaw || !String(memoryDirRaw).trim()) throw new Error('请填写要导入的记忆文件夹路径');
   if (!existsSync(memoryDir)) throw new Error('这个文件夹不存在：' + memoryDir);
   if (!statSync(memoryDir).isDirectory()) throw new Error('这不是文件夹：' + memoryDir);
+  const memoryMode = String(memoryModeRaw || 'self').trim().toLowerCase();
+  if (!MEMORY_MODES.has(memoryMode)) throw new Error('记忆方式只能是 self（自己记）或 xingxi（搭配星汐）');
 
   const names = readdirSync(memoryDir, { withFileTypes: true }).filter((e) => e.isFile()).map((e) => e.name);
   const known = ['master-profile.md', 'master-profile.txt', '人设.md', '人设.txt', 'persona.md', 'persona.txt'];
@@ -114,9 +214,10 @@ export function buildImportPreview(memoryDirRaw) {
   if (!source.trim()) throw new Error('人设文件是空的：' + sourceFile);
   return {
     memoryDir,
+    memoryMode,
     name: basename(memoryDir),
     sourceFile,
-    persona: withRoleScaffold(source, memoryDir),
+    persona: applyMemoryModeToPersona(source, memoryMode, memoryDir),
     files: names,
   };
 }
@@ -155,39 +256,53 @@ function writeData(file, data) {
   renameSync(tmp, file);
 }
 
-function fingerprintOf(c) {
-  return JSON.stringify([c.name, c.description || '', c.order ?? 50, c.persona || '']);
+function fingerprintOf(c, defaultMemoryMode, enablePwsh) {
+  return JSON.stringify([
+    c.name, c.description || '', c.order ?? 50, c.persona || '',
+    effectiveMemoryMode(c, defaultMemoryMode), c.memoryDir || '', enablePwsh ? 1 : 0,
+  ]);
 }
 
-function buildPreset(c) {
+function buildPreset(c, defaultMemoryMode, enablePwsh) {
+  const memoryMode = effectiveMemoryMode(c, defaultMemoryMode);
+  const plugins = [
+    {
+      id: 'persona',
+      name: '@deepseek-ai/dsh-persona',
+      config: {
+        prefix: applyMemoryModeToPersona(c.persona, memoryMode, c.memoryDir),
+        complete: true,
+        includeRuntimeContext: false,
+      },
+    },
+    { id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs' },
+    {
+      id: 'tool-fs-search',
+      name: '@deepseek-ai/dsh-tool-fs-search',
+      config: { sampleOverCapGlobResults: false },
+    },
+  ];
+  if (enablePwsh && process.platform === 'win32') {
+    plugins.push({ id: 'tool-pwsh', name: '@deepseek-ai/dsh-tool-pwsh' });
+  }
   return {
     id: c.id,
     name: c.name,
     description: c.description || `角色簿角色：${c.name}`,
     order: typeof c.order === 'number' ? c.order : 50,
-    plugins: [
-      {
-        id: 'persona',
-        name: '@deepseek-ai/dsh-persona',
-        config: { prefix: c.persona, complete: true, includeRuntimeContext: false },
-      },
-      { id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs' },
-      {
-        id: 'tool-fs-search',
-        name: '@deepseek-ai/dsh-tool-fs-search',
-        config: { sampleOverCapGlobResults: false },
-      },
-    ],
+    plugins,
   };
 }
 
-function publicCharacter(c, presetErrors) {
+function publicCharacter(c, presetErrors, defaultMemoryMode = 'self') {
+  const memoryMode = effectiveMemoryMode(c, defaultMemoryMode);
   return {
     id: c.id,
     name: c.name,
     description: c.description || '',
-    persona: c.persona || '',
+    persona: applyMemoryModeToPersona(c.persona, memoryMode, c.memoryDir || ''),
     memoryDir: c.memoryDir || '',
+    memoryMode,
     order: typeof c.order === 'number' ? c.order : 50,
     enabled: c.enabled !== false,
     updatedAt: c.updatedAt || null,
@@ -198,6 +313,8 @@ function publicCharacter(c, presetErrors) {
 export async function apply(ctx, config = {}) {
   const dataFile = resolve(String(config.dataFile || DEFAULT_DATA_FILE));
   const dataDir = dirname(dataFile);
+  const defaultMemoryMode = config.defaultMemoryMode === 'xingxi' ? 'xingxi' : 'self';
+  const enablePwsh = config.enablePwsh === true;
   const agentPresets = ctx.agentPresets;
   const tools = ctx.tools;
   const webServer = ctx.webServer;
@@ -291,7 +408,7 @@ export async function apply(ctx, config = {}) {
     const wanted = new Map(data.characters.filter((c) => c.enabled !== false).map((c) => [c.id, c]));
     for (const [id, info] of [...registrations]) {
       const c = wanted.get(id);
-      if (c && fingerprintOf(c) === info.fingerprint) continue;
+      if (c && fingerprintOf(c, defaultMemoryMode, enablePwsh) === info.fingerprint) continue;
       try { await info.unregister(); } catch (error) { ctx.logger?.warn?.(`character-hub: unregister ${id}: ${error?.message || error}`); }
       if (disposed) return;
       registrations.delete(id);
@@ -301,7 +418,7 @@ export async function apply(ctx, config = {}) {
       if (registrations.has(id)) continue;
       let unregister;
       try {
-        unregister = await agentPresets.register(buildPreset(c));
+        unregister = await agentPresets.register(buildPreset(c, defaultMemoryMode, enablePwsh));
       } catch (error) {
         if (disposed) return;
         presetErrors.set(id, String(error?.message || error));
@@ -313,7 +430,7 @@ export async function apply(ctx, config = {}) {
         try { await unregister(); } catch {}
         return;
       }
-      registrations.set(id, { unregister, fingerprint: fingerprintOf(c) });
+      registrations.set(id, { unregister, fingerprint: fingerprintOf(c, defaultMemoryMode, enablePwsh) });
       presetErrors.delete(id);
     }
     writeStatus();
@@ -330,20 +447,28 @@ export async function apply(ctx, config = {}) {
     const name = input.name !== undefined ? String(input.name).trim() : (existing ? existing.name : '');
     if (!name) throw new Error('角色名称不能为空');
     const description = input.description !== undefined ? String(input.description) : (existing?.description || '');
+    const fallbackMode = existing && MEMORY_MODES.has(existing.memoryMode)
+      ? existing.memoryMode
+      : defaultMemoryMode;
+    const memoryModeInput = input.memoryMode !== undefined && String(input.memoryMode).trim() !== ''
+      ? String(input.memoryMode).trim().toLowerCase()
+      : fallbackMode;
+    if (!MEMORY_MODES.has(memoryModeInput)) {
+      throw new Error('记忆方式只能是 self（自己记）或 xingxi（搭配星汐）');
+    }
+    const memoryMode = memoryModeInput;
     const rawMemoryDir = input.memoryDir !== undefined && String(input.memoryDir).trim() !== ''
       ? String(input.memoryDir).trim()
       : (existing?.memoryDir || resolve(dataDir, 'memory', id));
     if (!isAbsolute(rawMemoryDir)) throw new Error('记忆目录请填绝对路径，例如 C:\\Users\\you\\memory\\my-character');
     const memoryDir = resolve(rawMemoryDir);
-    // The template's placeholder is what a user who left "memoryDir" empty
-    // still has in their persona. Resolve it to the final absolute path.
-    const persona = (input.persona !== undefined ? String(input.persona) : (existing ? existing.persona : ''))
-      .split('（填你的记忆目录）').join(memoryDir);
-    if (input.enabled !== false && !persona.trim()) throw new Error('启用中的角色必须有人设文本');
+    const personaSource = input.persona !== undefined ? String(input.persona) : (existing ? existing.persona : '');
+    if (input.enabled !== false && !personaSource.trim()) throw new Error('启用中的角色必须有人设文本');
+    const persona = applyMemoryModeToPersona(personaSource, memoryMode, memoryDir);
     let order = input.order !== undefined ? Number(input.order) : (existing?.order ?? 50);
     if (!Number.isFinite(order)) order = 50;
     return {
-      id, name, description, persona, memoryDir, order,
+      id, name, description, persona, memoryDir, memoryMode, order,
       enabled: input.enabled !== undefined ? input.enabled !== false : (existing ? existing.enabled !== false : true),
       updatedAt: new Date().toISOString(),
     };
@@ -357,26 +482,34 @@ export async function apply(ctx, config = {}) {
     if (options.createOnly && existing) {
       throw new Error(`角色 ID「${id}」已经存在。新建要用一个新 ID；要修改已有角色请直接编辑它。`);
     }
+    const previousMode = existing ? effectiveMemoryMode(existing, defaultMemoryMode) : null;
     const next = coerceCharacter(input, existing);
-    next.persona = ensureChineseThinkingRule(next.persona);
     const nextData = existing
       ? { version: 1, characters: data.characters.map((c) => (c.id === id ? { ...next } : c)) }
       : { version: 1, characters: [...data.characters, { ...next }] };
     let memoryWarning = null;
-    try {
-      // New characters get their folder, starter card and diary folder for
-      // free; existing memory files are never overwritten.
-      ensureMemoryScaffold(next.memoryDir, next.name);
-    } catch (error) {
-      memoryWarning = String(error?.message || error);
-      ctx.logger?.warn?.('character-hub: prepare memory folder: ' + memoryWarning);
+    if (next.memoryMode === 'self') {
+      try {
+        // Only self-managed characters get their folder, starter card and
+        // diary folder. External-memory characters are path-only.
+        ensureMemoryScaffold(next.memoryDir, next.name);
+      } catch (error) {
+        memoryWarning = String(error?.message || error);
+        ctx.logger?.warn?.('character-hub: prepare memory folder: ' + memoryWarning);
+      }
     }
     // Write first; only adopt the new in-memory data after the disk write
     // succeeds, so a failed save never leaks into later reads or saves.
     writeData(dataFile, nextData);
     data = nextData;
     await syncPresets();
-    return memoryWarning ? { ...next, memoryWarning } : next;
+    const result = { ...next };
+    if (memoryWarning) result.memoryWarning = memoryWarning;
+    if (existing && previousMode !== next.memoryMode) {
+      result.modeChanged = true;
+      result.previousMode = previousMode;
+    }
+    return result;
   }
 
   function saveCharacter(input, options = {}) {
@@ -407,7 +540,7 @@ export async function apply(ctx, config = {}) {
 
     register({
       name: 'character_hub_list',
-      description: '列出角色簿里的角色：ID、名字、记忆目录、启用状态和预设是否有错。角色簿与设置里的「角色簿」页面是同一份数据。',
+      description: '列出角色簿里的角色：ID、名字、记忆方式（自己记 self / 搭配星汐 xingxi）、记忆目录、启用状态和预设是否有错。角色簿与设置里的「角色簿」页面是同一份数据。',
       parameters: { type: 'object', properties: {}, additionalProperties: false },
       output: TOOL_OUTPUT,
       async execute() {
@@ -417,7 +550,8 @@ export async function apply(ctx, config = {}) {
           .slice().sort((a, b) => (a.order ?? 50) - (b.order ?? 50))
           .map((c) => {
             const e = presetErrors.get(c.id);
-            return `${c.id}｜${c.name}｜${c.enabled === false ? '停用' : '启用'}｜记忆：${c.memoryDir}${e ? '｜预设错误：' + e : ''}`;
+            const mode = effectiveMemoryMode(c, defaultMemoryMode);
+            return `${c.id}｜${c.name}｜${c.enabled === false ? '停用' : '启用'}｜记忆方式：${memoryModeLabel(mode)}（${mode}）｜记忆目录：${c.memoryDir}${e ? '｜预设错误：' + e : ''}`;
           });
         return ok(`角色簿（${data.characters.length} 个）：\n${lines.join('\n')}`);
       },
@@ -425,7 +559,7 @@ export async function apply(ctx, config = {}) {
 
     register({
       name: 'character_hub_get',
-      description: '读取角色簿里一个角色的完整记录：显示名、描述、人设全文、记忆目录、排序、启用状态。',
+      description: '读取角色簿里一个角色的完整记录：显示名、描述、人设全文、记忆方式（self=自己记，xingxi=搭配星汐）、记忆目录、排序、启用状态。',
       parameters: {
         type: 'object',
         properties: { id: { type: 'string', description: '角色 ID（例如 my-character）' } },
@@ -436,13 +570,13 @@ export async function apply(ctx, config = {}) {
         if (loadError) return fail('角色簿数据读取失败，为防覆盖已暂停写入：' + loadError);
         const c = findCharacter(String(args?.id || ''));
         if (!c) return fail('没有这个角色：' + String(args?.id || ''));
-        return ok(JSON.stringify(publicCharacter(c, presetErrors), null, 2));
+        return ok(JSON.stringify(publicCharacter(c, presetErrors, defaultMemoryMode), null, 2));
       },
     });
 
     register({
       name: 'character_hub_save',
-      description: `新建或修改角色簿里的角色，并立即更新它的 Agent 预设。已有角色只需传 id 和要改的字段；新角色需要 id、name、persona，memoryDir 省略时用 ${join(dataDir, 'memory', '<id>')}。保存时会自动建好 memoryDir 目录、日记/ 和空白 记忆卡.md（已有文件绝不覆盖）。改完后的新会话生效，已经开着的会话仍保留旧设定，重新选择预设或新开会话才用新设定。`,
+      description: `新建或修改角色簿里的角色，并立即更新它的 Agent 预设。已有角色只需传 id 和要改的字段；新角色需要 id、name、persona，memoryDir 省略时用 ${join(dataDir, 'memory', '<id>')}。memoryMode 可选 self（自己记，默认）或 xingxi（搭配星汐）：self 会补上自己读写记忆卡和日记的提示，并在保存时准备 memoryDir 目录、日记/ 和空白 记忆卡.md（已有文件绝不覆盖）；xingxi 只保存路径，不补自写提示，也不创建或改写任何记忆文件。省略 memoryMode 时已有角色沿用原模式，新角色默认 ${defaultMemoryMode}。切到 xingxi 会移除角色簿自动补的旧记忆说明；切回 self 会补回说明和缺失文件。改完后的新会话生效，已经开着的会话仍保留旧设定，重新选择预设或新开会话才用新设定。`,
       parameters: {
         type: 'object',
         properties: {
@@ -451,6 +585,7 @@ export async function apply(ctx, config = {}) {
           description: { type: 'string', description: '预设列表里的一句说明' },
           persona: { type: 'string', description: '完整的人设/系统提示词' },
           memoryDir: { type: 'string', description: '这个角色的记忆目录绝对路径' },
+          memoryMode: { type: 'string', enum: ['self', 'xingxi'], description: '记忆方式：self=自己记（保留自读自写提示和记忆文件脚手架）；xingxi=搭配星汐（只存路径，不注入自写提示，不创建/改写记忆文件）' },
           order: { type: 'number', description: '预设列表里的排序，小的在前' },
           enabled: { type: 'boolean', description: 'false 就把该角色从预设列表暂时隐去' },
         },
@@ -462,6 +597,9 @@ export async function apply(ctx, config = {}) {
           const c = await saveCharacter(args || {});
           const err = presetErrors.get(c.id);
           return ok(`已保存「${c.name}」（${c.id}）。`
+            + `\n记忆方式：${memoryModeLabel(c.memoryMode)}（${c.memoryMode}）`
+            + (c.memoryMode === 'xingxi' ? '\n角色簿只保存记忆目录路径；请自行安装星汐，并在星汐→星坊把当前会话绑定到这个目录。' : '')
+            + (c.modeChanged ? `\n记忆方式已从「${memoryModeLabel(c.previousMode)}」切换为「${memoryModeLabel(c.memoryMode)}」，角色簿已同步自动记忆说明。` : '')
             + (err ? `\n但预设注册失败：${err}` : `\n新会话可选「${c.name}」预设。`)
             + (c.memoryWarning ? `\n记忆目录未能准备：${c.memoryWarning}` : ''));
         } catch (error) { return fail(String(error?.message || error)); }
@@ -527,27 +665,34 @@ export async function apply(ctx, config = {}) {
           return;
         }
         sendJson(res, 200, {
-          ok: true, dataFile,
-          characters: data.characters.slice().sort((a, b) => (a.order ?? 50) - (b.order ?? 50)).map((c) => publicCharacter(c, presetErrors)),
+          ok: true, dataFile, defaultMemoryMode,
+          characters: data.characters.slice().sort((a, b) => (a.order ?? 50) - (b.order ?? 50)).map((c) => publicCharacter(c, presetErrors, defaultMemoryMode)),
         });
         return;
       }
       if (req.method === 'POST' && pathname === ROUTE + '/api/save') {
         const body = await readBody(req);
         const saved = await saveCharacter(body && body.character ? body.character : body, { createOnly: Boolean(body && body.createOnly) });
-        sendJson(res, 200, { ok: true, id: saved.id, memoryWarning: saved.memoryWarning || null, characters: data.characters.slice().sort((a, b) => (a.order ?? 50) - (b.order ?? 50)).map((c) => publicCharacter(c, presetErrors)) });
+        sendJson(res, 200, {
+          ok: true, id: saved.id,
+          memoryWarning: saved.memoryWarning || null,
+          modeChanged: Boolean(saved.modeChanged),
+          previousMode: saved.previousMode || null,
+          defaultMemoryMode,
+          characters: data.characters.slice().sort((a, b) => (a.order ?? 50) - (b.order ?? 50)).map((c) => publicCharacter(c, presetErrors, defaultMemoryMode)),
+        });
         return;
       }
       if (req.method === 'POST' && pathname === ROUTE + '/api/import-preview') {
         const body = await readBody(req);
-        const preview = buildImportPreview(body?.memoryDir || body?.path || '');
+        const preview = buildImportPreview(body?.memoryDir || body?.path || '', body?.memoryMode || defaultMemoryMode);
         sendJson(res, 200, { ok: true, ...preview });
         return;
       }
       if (req.method === 'POST' && pathname === ROUTE + '/api/delete') {
         const body = await readBody(req);
         await deleteCharacter(String(body?.id || ''));
-        sendJson(res, 200, { ok: true, characters: data.characters.slice().sort((a, b) => (a.order ?? 50) - (b.order ?? 50)).map((c) => publicCharacter(c, presetErrors)) });
+        sendJson(res, 200, { ok: true, defaultMemoryMode, characters: data.characters.slice().sort((a, b) => (a.order ?? 50) - (b.order ?? 50)).map((c) => publicCharacter(c, presetErrors, defaultMemoryMode)) });
         return;
       }
       sendJson(res, 404, { ok: false, error: 'not found' });
