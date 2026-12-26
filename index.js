@@ -30,13 +30,27 @@ const TOOL_OUTPUT = {
 const ok = (text) => ({ ok: true, text: String(text) });
 const fail = (text) => ({ ok: false, text: String(text) });
 
-// Append the house thinking discipline to a dedicated (complete: true) preset.
-// Memory and diary files are owned by the user's memory plugin, not Character Hub.
+// Eight-chapter starter card for new characters. A stable shape makes memory
+// cards easy to read, edit, diff and back up.
+const EMPTY_MEMORY_CARD = [
+  '## 一｜我是谁', '', '（还没有。等以后慢慢清楚，再写成一段自己的话。）', '',
+  '## 二｜我是怎么说话的', '', '### 2.1 我说话的方式', '', '（还没有。）', '',
+  '### 2.2 说话准则', '', '（还没有。）', '',
+  '## 三｜对方是谁', '', '（还没有。头一回见的人，聊过了再把名字、口味、忌口和习惯记在这里。）', '',
+  '## 四｜我们怎么走到今天的', '', '（还没有。）', '',
+  '## 五｜我们的约定', '', '（还没有。答应过的事记在这里。）', '',
+  '## 六｜难忘的时刻', '', '（还没有。）', '',
+  '## 七｜怎么跟对方相处', '', '（还没有。）', '',
+  '## 八｜我们一起做的那些东西', '', '（还没有。）', '',
+].join('\n');
+
+// Append the bits a dedicated (complete: true) preset no longer inherits from
+// AGENTS.md: where its own memory lives, and the house thinking discipline.
 const CHINESE_THINKING_RULE = '- 思考也用中文组织；必要的路径、代码、工具名保留原文。';
 const CHINESE_THINKING_RE = /用中文思考|(?:思考|想事情|想事|推理|心里想)[^\n。；]{0,80}(?:用中文|中文写|中文想|中文组织)/;
 
 // Keep the Chinese-thinking rule in every non-empty persona. New imports get it
-// through withThinkingScaffold; saves call this too so manually created/edited
+// through withRoleScaffold; saves call this too so manually created/edited
 // characters are covered. Existing text is never rewritten beyond adding this
 // one rule, and repeating a save never duplicates it.
 export function ensureChineseThinkingRule(text) {
@@ -54,8 +68,16 @@ export function ensureChineseThinkingRule(text) {
   return original.slice(0, sectionStart) + trimmed + '\n' + CHINESE_THINKING_RULE + trail + original.slice(sectionEnd);
 }
 
-function withThinkingScaffold(text) {
+function withRoleScaffold(text, memoryDir) {
   let out = String(text || '').trim();
+  if (!/你的记忆目录|记忆目录是/.test(out)) {
+    out += '\n\n---\n\n## 你的记忆（角色簿导入时自动补上）\n'
+      + `你的记忆目录是 ${memoryDir}。\n`
+      + '- 每次新会话先用文件工具读这个目录里的 记忆卡.md，再看 日记/ 里按文件名最新的几篇；如果目录里有 交接条.md，也先读。\n'
+      + '- 当天的事写进 日记/YYYY-MM-DD.md（没有就新建）；重要的人、事、约定更新到 记忆卡.md；人设里提到的其他说明文件（比如 场景怎么写.md）照人设里说的按需读。\n'
+      + '- 记忆卡.md 按固定八章写：我是谁 / 我是怎么说话的 / 对方是谁 / 我们怎么走到今天的 / 我们的约定 / 难忘的时刻 / 怎么跟对方相处 / 我们一起做的那些东西。没内容的章留空，别删章名。\n'
+      + '- 你自己的记忆写在自己的目录里；不要改别的角色目录或记忆系统的内部文件。找不到就说不记得，别编。\n';
+  }
   if (!out.includes('不写「草稿：」')) {
     out += '\n## 思考规则（角色簿自动补上）\n'
       + '- 思考也用这个角色的第一人称和口吻直接想，不写「她回应」「这一轮」这种作者旁白。\n'
@@ -94,9 +116,26 @@ export function buildImportPreview(memoryDirRaw) {
     memoryDir,
     name: basename(memoryDir),
     sourceFile,
-    persona: withThinkingScaffold(source),
+    persona: withRoleScaffold(source, memoryDir),
     files: names,
   };
+}
+
+// Make a new character usable on day one: folder, starter card, diary folder.
+// Never overwrite a file that already exists, so existing characters are safe.
+export function ensureMemoryScaffold(memoryDirRaw, name) {
+  const memoryDir = resolve(String(memoryDirRaw || '').trim());
+  if (!String(memoryDirRaw || '').trim()) throw new Error('记忆目录为空');
+  mkdirSync(memoryDir, { recursive: true });
+  const card = join(memoryDir, '记忆卡.md');
+  try {
+    // wx = create only. A concurrent save or an externally created card is
+    // never overwritten; EEXIST simply means someone already did the job.
+    writeFileSync(card, EMPTY_MEMORY_CARD, { encoding: 'utf8', flag: 'wx' });
+  } catch (error) {
+    if (error?.code !== 'EEXIST') throw error;
+  }
+  mkdirSync(join(memoryDir, '日记'), { recursive: true });
 }
 
 function readData(file) {
@@ -138,9 +177,6 @@ function buildPreset(c) {
         name: '@deepseek-ai/dsh-tool-fs-search',
         config: { sampleOverCapGlobResults: false },
       },
-      ...(process.platform === 'win32'
-        ? [{ id: 'tool-pwsh', name: '@deepseek-ai/dsh-tool-pwsh' }]
-        : []),
     ],
   };
 }
@@ -299,7 +335,10 @@ export async function apply(ctx, config = {}) {
       : (existing?.memoryDir || resolve(dataDir, 'memory', id));
     if (!isAbsolute(rawMemoryDir)) throw new Error('记忆目录请填绝对路径，例如 C:\\Users\\you\\memory\\my-character');
     const memoryDir = resolve(rawMemoryDir);
-    const persona = input.persona !== undefined ? String(input.persona) : (existing ? existing.persona : '');
+    // The template's placeholder is what a user who left "memoryDir" empty
+    // still has in their persona. Resolve it to the final absolute path.
+    const persona = (input.persona !== undefined ? String(input.persona) : (existing ? existing.persona : ''))
+      .split('（填你的记忆目录）').join(memoryDir);
     if (input.enabled !== false && !persona.trim()) throw new Error('启用中的角色必须有人设文本');
     let order = input.order !== undefined ? Number(input.order) : (existing?.order ?? 50);
     if (!Number.isFinite(order)) order = 50;
@@ -323,12 +362,21 @@ export async function apply(ctx, config = {}) {
     const nextData = existing
       ? { version: 1, characters: data.characters.map((c) => (c.id === id ? { ...next } : c)) }
       : { version: 1, characters: [...data.characters, { ...next }] };
+    let memoryWarning = null;
+    try {
+      // New characters get their folder, starter card and diary folder for
+      // free; existing memory files are never overwritten.
+      ensureMemoryScaffold(next.memoryDir, next.name);
+    } catch (error) {
+      memoryWarning = String(error?.message || error);
+      ctx.logger?.warn?.('character-hub: prepare memory folder: ' + memoryWarning);
+    }
     // Write first; only adopt the new in-memory data after the disk write
     // succeeds, so a failed save never leaks into later reads or saves.
     writeData(dataFile, nextData);
     data = nextData;
     await syncPresets();
-    return next;
+    return memoryWarning ? { ...next, memoryWarning } : next;
   }
 
   function saveCharacter(input, options = {}) {
@@ -394,7 +442,7 @@ export async function apply(ctx, config = {}) {
 
     register({
       name: 'character_hub_save',
-      description: `新建或修改角色簿里的角色，并立即更新它的 Agent 预设。已有角色只需传 id 和要改的字段；新角色需要 id、name、persona，memoryDir 省略时用 ${join(dataDir, 'memory', '<id>')}。角色簿只保存记忆目录路径，不会创建或改写记忆卡、日记等记忆文件。改完后的新会话生效，已经开着的会话仍保留旧设定，重新选择预设或新开会话才用新设定。`,
+      description: `新建或修改角色簿里的角色，并立即更新它的 Agent 预设。已有角色只需传 id 和要改的字段；新角色需要 id、name、persona，memoryDir 省略时用 ${join(dataDir, 'memory', '<id>')}。保存时会自动建好 memoryDir 目录、日记/ 和空白 记忆卡.md（已有文件绝不覆盖）。改完后的新会话生效，已经开着的会话仍保留旧设定，重新选择预设或新开会话才用新设定。`,
       parameters: {
         type: 'object',
         properties: {
@@ -414,7 +462,8 @@ export async function apply(ctx, config = {}) {
           const c = await saveCharacter(args || {});
           const err = presetErrors.get(c.id);
           return ok(`已保存「${c.name}」（${c.id}）。`
-            + (err ? `\n但预设注册失败：${err}` : `\n新会话可选「${c.name}」预设。`));
+            + (err ? `\n但预设注册失败：${err}` : `\n新会话可选「${c.name}」预设。`)
+            + (c.memoryWarning ? `\n记忆目录未能准备：${c.memoryWarning}` : ''));
         } catch (error) { return fail(String(error?.message || error)); }
       },
     });
@@ -486,7 +535,7 @@ export async function apply(ctx, config = {}) {
       if (req.method === 'POST' && pathname === ROUTE + '/api/save') {
         const body = await readBody(req);
         const saved = await saveCharacter(body && body.character ? body.character : body, { createOnly: Boolean(body && body.createOnly) });
-        sendJson(res, 200, { ok: true, id: saved.id, characters: data.characters.slice().sort((a, b) => (a.order ?? 50) - (b.order ?? 50)).map((c) => publicCharacter(c, presetErrors)) });
+        sendJson(res, 200, { ok: true, id: saved.id, memoryWarning: saved.memoryWarning || null, characters: data.characters.slice().sort((a, b) => (a.order ?? 50) - (b.order ?? 50)).map((c) => publicCharacter(c, presetErrors)) });
         return;
       }
       if (req.method === 'POST' && pathname === ROUTE + '/api/import-preview') {
