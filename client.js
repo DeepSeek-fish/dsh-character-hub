@@ -8,10 +8,31 @@ window.__ModuleLoader__.load({
     const { useState, useEffect, useCallback, useRef } = React;
     const API = '/dsh-character-hub/api';
     const SUPPORT_URL = 'https://ifdian.net/a/DeepDeep';
+    const FEEDBACK_URL = 'https://github.com/DeepSeek-fish/dsh-character-hub/issues/new/choose';
     const MEMORY_MODE_LABELS = { self: '自己记', xingxi: '搭配星汐' };
+    const PRESET_MODE_LABELS = {
+      pure: '纯角色', custom: '自定义', standard: '标准模式', chat: '聊天模式',
+      ptc: 'PTC 模式', minimal: '极简模式', cordis: '创造模式',
+    };
+    const CAPABILITY_OPTIONS = [
+      ['fileTools', '文件读写（read / write / edit）'],
+      ['fsSearch', '文件搜索（找旧记录）'],
+      ['time', '轻量时间上下文（日期、时区、间隔）'],
+      ['xingxi', '允许星汐工具（xingxi / xingxi_read）'],
+      ['pwsh', '终端 pwsh'],
+      ['agentInstructions', '全局 AGENTS.md'],
+      ['skills', '技能目录与 skill 工具'],
+      ['web', '网页搜索 / 抓取'],
+      ['subagents', '子代理工具'],
+      ['extras', '问答 / 待办 / 目标工具'],
+    ];
 
     function memoryModeLabel(mode) {
       return MEMORY_MODE_LABELS[mode] || MEMORY_MODE_LABELS.self;
+    }
+
+    function presetModeLabel(mode) {
+      return PRESET_MODE_LABELS[mode] || PRESET_MODE_LABELS.pure;
     }
 
     function newCharId() {
@@ -57,6 +78,7 @@ window.__ModuleLoader__.load({
 .chub-bad{font-size:12px;line-height:1.55;color:var(--dsw-alias-state-error-primary);white-space:pre-wrap}
 .chub-box{border:1px solid var(--dsw-alias-border-l1);background:color-mix(in srgb,var(--dsw-alias-bg-layer-1) 55%,transparent);border-radius:9px;padding:10px 12px}
 .chub-foot{font-size:11.5px;color:var(--dsw-alias-label-tertiary);word-break:break-all}
+.chub-link{color:var(--dsw-alias-state-business-primary);text-decoration:underline;text-underline-offset:2px}
 .chub-check{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--dsw-alias-label-primary);cursor:pointer}
 `;
 
@@ -105,7 +127,12 @@ window.__ModuleLoader__.load({
     function SettingsPage() {
       const [chars, setChars] = useState([]);
       const [dataFile, setDataFile] = useState('');
+      const [bundleFile, setBundleFile] = useState('');
       const [defaultMemoryMode, setDefaultMemoryMode] = useState('self');
+      const [defaultCapabilities, setDefaultCapabilities] = useState({
+        fileTools: true, fsSearch: true, pwsh: false, time: true, agentInstructions: false,
+        skills: false, web: false, subagents: false, extras: false, xingxi: true,
+      });
       const [selectedId, setSelectedId] = useState('');
       const [draft, setDraft] = useState(null);
       const [newMode, setNewMode] = useState(false);
@@ -138,7 +165,9 @@ window.__ModuleLoader__.load({
           if (!json.ok) throw new Error(json.error || '读取失败');
           if (seq !== requestSeq.current) return;
           setDataFile(json.dataFile || '');
+          setBundleFile(json.bundleFile || '');
           setDefaultMemoryMode(json.defaultMemoryMode === 'xingxi' ? 'xingxi' : 'self');
+          if (json.defaultCapabilities) setDefaultCapabilities(json.defaultCapabilities);
           applyState(json.characters || [], keepSelection ? selectedId : '');
         } catch (e) {
           if (seq !== requestSeq.current) return;
@@ -151,12 +180,6 @@ window.__ModuleLoader__.load({
       useEffect(() => { load(false); }, []);
 
       const confirmDiscard = () => !dirty || window.confirm('有还没保存的修改，确定丢掉？');
-
-      const reloadFromDisk = () => {
-        if (busy) return;
-        if (!confirmDiscard()) return;
-        load(true);
-      };
 
       const select = (id) => {
         if (busy) return;
@@ -176,7 +199,7 @@ window.__ModuleLoader__.load({
         const mode = defaultMemoryMode === 'xingxi' ? 'xingxi' : 'self';
         setDraft({
           id, name: '', description: '', persona: blankPersona('', '', mode),
-          memoryMode: mode,
+          memoryMode: mode, presetMode: 'pure', capabilities: { ...defaultCapabilities },
           memoryDir: '', order: 50, enabled: true, presetError: null,
         });
         setImporting(false); setImportPath('');
@@ -187,6 +210,10 @@ window.__ModuleLoader__.load({
         setDraft((d) => {
           if (!d) return d;
           const next = { ...d, [key]: value };
+          if (key === 'presetMode') {
+            if (value === 'pure') next.capabilities = { ...defaultCapabilities };
+            else if (!next.capabilities) next.capabilities = { ...defaultCapabilities };
+          }
           if (newMode && key === 'memoryMode') {
             const oldTemplate = blankPersona(d.name, d.memoryDir, d.memoryMode || 'self');
             if (String(d.persona || '') === oldTemplate) next.persona = blankPersona(d.name, d.memoryDir, value);
@@ -201,6 +228,11 @@ window.__ModuleLoader__.load({
           return next;
         });
         setDirty(true); setNotice('');
+      };
+
+      const changeCapability = (key, checked) => {
+        if (!draft) return;
+        change('capabilities', { ...(draft.capabilities || {}), [key]: Boolean(checked) });
       };
 
       const importFromFolder = async () => {
@@ -222,6 +254,7 @@ window.__ModuleLoader__.load({
             id, name: json.name || '', description: '从记忆文件夹导入',
             persona: json.persona || '', memoryDir: json.memoryDir || path,
             memoryMode: json.memoryMode || defaultMemoryMode,
+            presetMode: 'pure', capabilities: { ...defaultCapabilities },
             order: 60, enabled: true, presetError: null,
           });
           setImporting(false); setImportPath('');
@@ -248,6 +281,8 @@ window.__ModuleLoader__.load({
             id: draft.id, name: draft.name, description: draft.description,
             persona: draft.persona, memoryDir: draft.memoryDir,
             memoryMode: draft.memoryMode || 'self',
+            presetMode: draft.presetMode || 'pure',
+            capabilities: draft.capabilities || {},
             order: draft.order, enabled: draft.enabled,
           };
           const response = await fetch(API + '/save', {
@@ -262,14 +297,16 @@ window.__ModuleLoader__.load({
           setNewMode(false);
           setDraft(saved ? { ...saved } : null);
           setDirty(false);
-          if (saved && saved.presetError) setError('已保存到角色簿，但预设注册失败：' + saved.presetError);
+          if (saved && saved.presetError) setError('已保存到角色簿，但原生预设 bundle 写入失败：' + saved.presetError);
+          else if (json.bundleWarning) setError('已保存到角色簿，但原生预设 bundle 写入失败：' + json.bundleWarning);
           else if (json.memoryWarning) setError('已保存到角色簿，但记忆目录没有准备好：' + json.memoryWarning);
           else {
             const savedMode = (saved && saved.memoryMode) || payload.memoryMode;
-            let message = '已保存并应用到预设列表。记忆方式：' + memoryModeLabel(savedMode) + '（' + savedMode + '）。';
+            const savedPresetMode = (saved && saved.presetMode) || payload.presetMode;
+            let message = '已保存并写入原生预设 bundle。记忆方式：' + memoryModeLabel(savedMode) + '（' + savedMode + '）；预设模式：' + presetModeLabel(savedPresetMode) + '。';
             if (json.modeChanged) message += '\n已切换记忆方式，角色簿已同步自动记忆说明；没有删除任何记忆文件。';
             if (savedMode === 'xingxi') message += '\n请自行安装星汐，并在星汐 → 星坊把当前会话绑定到这个记忆目录；角色簿不创建或改写记忆文件。';
-            message += '\n新开会话选「' + (saved ? saved.name : '') + '」才用新设定；已经开着的会话仍是旧设定。';
+            message += '\n原生预设由 DSH 自己加载；角色簿插件以后加载失败也不影响已保存的角色。新开会话选「' + (saved ? saved.name : '') + '」才用新设定；已经开着的会话仍是旧设定。';
             setNotice(message);
           }
         } catch (e) {
@@ -279,7 +316,7 @@ window.__ModuleLoader__.load({
 
       const remove = async () => {
         if (!draft || newMode || busy) return;
-        if (!window.confirm('从角色簿移除「' + draft.name + '」并注销预设？\n不会删除记忆文件和人设原文。')) return;
+        if (!window.confirm('从角色簿移除「' + draft.name + '」并从原生预设 bundle 移除？\n不会删除记忆文件和人设原文。')) return;
         setBusy(true); setError(''); setNotice('');
         try {
           const response = await fetch(API + '/delete', {
@@ -306,7 +343,7 @@ window.__ModuleLoader__.load({
             onClick: () => select(c.id), 'aria-pressed': selectedId === c.id, disabled: busy,
             },
             h('span', { className: 'chub-name' }, c.name || c.id),
-            h('span', { className: 'chub-meta' }, c.id + ' · ' + memoryModeLabel(c.memoryMode) + (c.enabled === false ? ' · 停用' : '')),
+            h('span', { className: 'chub-meta' }, c.id + ' · ' + presetModeLabel(c.presetMode) + ' · ' + memoryModeLabel(c.memoryMode) + (c.enabled === false ? ' · 停用' : '')),
             c.presetError ? h('span', { className: 'chub-bad' }, '预设错误：' + c.presetError) : null,
           )),
         h('button', { type: 'button', className: 'chub-btn', onClick: startNew, disabled: busy }, '＋ 新增角色'),
@@ -326,6 +363,15 @@ window.__ModuleLoader__.load({
       );
 
       const draftMemoryMode = draft && draft.memoryMode === 'xingxi' ? 'xingxi' : 'self';
+      const draftPresetMode = draft && PRESET_MODE_LABELS[draft.presetMode] ? draft.presetMode : 'pure';
+      const draftCapabilities = draft && draft.capabilities && typeof draft.capabilities === 'object'
+        ? { ...defaultCapabilities, ...draft.capabilities }
+        : { ...defaultCapabilities };
+      const presetModeHint = draftPresetMode === 'pure'
+        ? '纯角色（推荐）：人设 + 文件读写 + 文件搜索 + 轻量时间上下文；默认允许星汐工具；pwsh 按本地默认。结果写入原生预设 bundle，角色簿插件加载失败也能继续用。要逐项开关，请切到「自定义」。'
+        : draftPresetMode === 'custom'
+          ? '自定义：按下面的勾选生成；未勾选的全局/宿主工具会尽量在这个角色的预设里收窄，其他插件和全局设置不受影响。'
+          : `这是复制 DSH 当前「${presetModeLabel(draftPresetMode)}」的完整工具和上下文，再把系统人设换成当前角色。属于快照：DSH 升级后要重新保存生成；不要把它和纯角色混用，一个角色同一时间只选一种模式。`;
       let editor;
       if (!draft) {
         editor = h('div', { className: 'chub-editor chub-box' },
@@ -351,11 +397,32 @@ window.__ModuleLoader__.load({
           h('label', { className: 'chub-field' }, h('span', { className: 'chub-label' }, '记忆目录'), h('input', { className: 'chub-input', value: draft.memoryDir, onChange: (e) => change('memoryDir', e.target.value), placeholder: '留空 = 数据目录下的 memory/<id>', disabled: busy }), h('span', { className: 'chub-hint' }, draftMemoryMode === 'xingxi'
             ? '只记录路径，不创建或改写记忆文件；请先准备好这个目录，再到星汐 → 星坊按会话绑定。绑定按会话记录，每个新会话都要重新绑。'
             : '保存时如果目录不存在，会自动建好目录、日记/ 和空白 记忆卡.md（已有文件不覆盖）。')),
+          h('label', { className: 'chub-field' }, h('span', { className: 'chub-label' }, '预设模式'),
+            h('select', { className: 'chub-input', value: draftPresetMode, onChange: (e) => change('presetMode', e.target.value), disabled: busy, 'aria-label': '预设模式' },
+              h('option', { value: 'pure' }, '纯角色（推荐）'),
+              h('option', { value: 'custom' }, '自定义（高级）'),
+              h('option', { value: 'standard' }, '标准模式'),
+              h('option', { value: 'chat' }, '聊天模式'),
+              h('option', { value: 'ptc' }, 'PTC 模式'),
+              h('option', { value: 'minimal' }, '极简模式'),
+              h('option', { value: 'cordis' }, '创造模式'),
+            ),
+            h('span', { className: 'chub-hint' }, presetModeHint),
+          ),
+          draftPresetMode === 'custom' ? h('div', { className: 'chub-box' },
+            h('div', { className: 'chub-label' }, '工具与上下文（高级）'),
+            h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px', marginTop: '7px' } },
+              CAPABILITY_OPTIONS.map(([key, labelText]) => h('label', { key, className: 'chub-check' },
+                h('input', { type: 'checkbox', checked: Boolean(draftCapabilities[key]), onChange: (e) => changeCapability(key, e.target.checked), disabled: busy }),
+                labelText,
+              )),
+            ),
+            h('span', { className: 'chub-hint' }, '文件/记忆与本地 pwsh 按需保留；星汐工具只在已安装星汐时真正存在。其它 Host 插件工具默认收窄。'),
+          ) : null,
           h('label', { className: 'chub-check' }, h('input', { type: 'checkbox', checked: draft.enabled !== false, onChange: (e) => change('enabled', e.target.checked), disabled: busy }), '在预设列表里启用'),
-          h('label', { className: 'chub-field' }, h('span', { className: 'chub-label' }, '人设 / 系统提示词'), h('textarea', { className: 'chub-area chub-persona', value: draft.persona, onChange: (e) => change('persona', e.target.value), spellCheck: false, disabled: busy }), h('span', { className: 'chub-hint' }, '整段文字就是这个角色预设的系统提示词。complete 模式只屏蔽其他系统提示，不会屏蔽全局 AGENTS.md；工具定义仍会随挂载提供。改完保存后，新开的会话才用新人设；已经开着的会话仍是旧设定。')),
+          h('label', { className: 'chub-field' }, h('span', { className: 'chub-label' }, '人设 / 系统提示词'), h('textarea', { className: 'chub-area chub-persona', value: draft.persona, onChange: (e) => change('persona', e.target.value), spellCheck: false, disabled: busy }), h('span', { className: 'chub-hint' }, '整段文字就是这个角色预设的系统提示词。complete 模式只保留角色人设作为系统提示；需要哪些工具和上下文，用上面的「预设模式 / 工具与上下文」选择。改完保存后，新开的会话才用新人设；已经开着的会话仍是旧设定。')),
           h('div', { className: 'chub-row' },
             h('button', { type: 'button', className: 'chub-btn primary', onClick: save, disabled: busy || !dirty }, busy ? '保存中…' : (dirty ? '保存并应用' : '没有未保存的改动')),
-            h('button', { type: 'button', className: 'chub-btn', onClick: reloadFromDisk, disabled: busy }, '重新读取磁盘'),
             !newMode ? h('button', { type: 'button', className: 'chub-btn danger', onClick: remove, disabled: busy }, '从角色簿移除') : null,
           ),
           error ? h('div', { className: 'chub-bad', role: 'alert' }, error) : null,
@@ -365,11 +432,15 @@ window.__ModuleLoader__.load({
 
       return h('div', { className: 'chub-root' },
         PageTitle(),
-        h('p', { className: 'chub-sub' }, '每个角色 = 一份完整人设 + 记忆目录 + 记忆方式（自己记 / 搭配星汐）。在这里改的和用工具改的是同一份数据；保存后立即注册成新的 Agent 预设。'),
+        h('p', { className: 'chub-sub' }, '每个角色 = 一份完整人设 + 记忆目录 + 记忆方式 + 预设模式。保存后写进原生预设 bundle，由 DSH 自己加载；角色簿插件只是设置工具，加载失败也不影响已保存的角色。'),
         h('div', { className: 'chub-cols' }, list, editor),
         error && !draft ? h('div', { className: 'chub-bad', role: 'alert' }, error) : null,
         error && draft ? null : null,
-        h('div', { className: 'chub-foot' }, '数据文件：' + (dataFile || '（读取中）') + '　｜　记忆文件由所选记忆方式管理；「移除」只删角色簿记录和预设，不删记忆。'),
+        h('div', { className: 'chub-foot' }, '数据文件：' + (dataFile || '（读取中）') + '　｜　原生预设 bundle：' + (bundleFile || '（读取中）') + '　｜　记忆文件由所选记忆方式管理；「移除」只删角色簿记录和预设，不删记忆。'),
+        h('div', { className: 'chub-foot' },
+          h('a', { className: 'chub-link', href: FEEDBACK_URL, target: '_blank', rel: 'noopener noreferrer' }, '反馈与建议'),
+          '（GitHub Issues，公开可见；请勿贴人设、记忆内容或账号信息）',
+        ),
       );
     }
 

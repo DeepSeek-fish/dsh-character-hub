@@ -7,7 +7,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { EventEmitter } from 'node:events';
+import { createRequire } from 'node:module';
 import { apply, buildImportPreview, ensureMemoryScaffold, ensureChineseThinkingRule, applyMemoryModeToPersona } from '../index.js';
+import { renderPresetBundle } from '../native-presets.js';
+
+function loadYamlParser() {
+  const candidates = [];
+  if (process.env.DSH_PROFILE_DIR) candidates.push(path.join(process.env.DSH_PROFILE_DIR, 'package.json'));
+  if (process.env.DSH_INSTALL_DIR) candidates.push(path.join(process.env.DSH_INSTALL_DIR, 'package.json'));
+  if (process.resourcesPath) candidates.push(path.join(process.resourcesPath, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'package.json'));
+  candidates.push(path.join(path.dirname(process.execPath), 'resources', 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'package.json'));
+  for (const pkg of candidates) {
+    try { return createRequire(pkg)('yaml'); } catch {}
+  }
+  try { return createRequire(import.meta.url)('yaml'); } catch {}
+  throw new Error('yaml parser unavailable: run tests with DSH installed or the yaml package available');
+}
+const YAML = loadYamlParser();
 
 function tempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -42,6 +58,9 @@ function mockContext(options = {}) {
     register(definition) {
       tools.set(definition.name, definition);
       return () => tools.delete(definition.name);
+    },
+    getAll() {
+      return [...tools.keys(), 'xingxi', 'xingxi_read', 'draw_meme'].map((name) => ({ name }));
     },
   };
   const webServer = {
@@ -109,7 +128,21 @@ function freshEnv(prefix, characters, options = {}) {
   const env = mockContext(options);
   env.root = root;
   env.dataFile = dataFile;
+  env.patchFile = path.join(root, 'presets-bundle', 'cordis.patch.yml');
   return env;
+}
+
+function bundleRows(env) {
+  const text = fs.readFileSync(env.patchFile, 'utf8');
+  return YAML.parse(text, { logLevel: 'silent' });
+}
+
+function presetOf(env, id) {
+  for (const row of bundleRows(env)) {
+    const hit = (row.insert || []).find((entry) => entry?.config?.id === id);
+    if (hit) return hit.config;
+  }
+  return undefined;
 }
 
 test('buildImportPreview reads master-profile and appends memory + thinking rules by default', () => {
@@ -167,7 +200,7 @@ test('ensureMemoryScaffold creates eight chapters and never overwrites an existi
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('concurrent saves are serialized and the registered preset matches the final disk state', async () => {
+test('concurrent saves are serialized and the native bundle matches the final disk state', async () => {
   const env = freshEnv('hub-race-', [char('one', '一号', '人设一', path.join(os.tmpdir(), 'hub-race-mem'), 1)]);
   try {
     await apply(env.ctx, { dataFile: env.dataFile });
@@ -176,14 +209,15 @@ test('concurrent saves are serialized and the registered preset matches the fina
       JSON.stringify({ character: { id: 'one', name, persona, memoryDir: path.join(env.root, 'mem-one') } }));
     await Promise.all([save('改名二', 'v2'), save('改名三', 'v3')]);
     const disk = JSON.parse(fs.readFileSync(env.dataFile, 'utf8')).characters[0];
-    const record = env.registered.get('one');
+    const record = presetOf(env, 'one');
     assert.ok(record);
     assert.equal(disk.name, '改名三');
-    assert.equal(record.definition.name, disk.name);
-    assert.ok(record.definition.plugins[0].config.prefix.startsWith('v3'));
-    assert.match(record.definition.plugins[0].config.prefix, /思考也用中文组织/);
-    assert.match(record.definition.plugins[0].config.prefix, /你的记忆目录是/);
-    assert.ok(!record.definition.plugins.some((plugin) => plugin.name === '@deepseek-ai/dsh-tool-pwsh'));
+    assert.equal(record.name, disk.name);
+    assert.ok(record.plugins[0].config.prefix.startsWith('v3'));
+    assert.match(record.plugins[0].config.prefix, /思考也用中文组织/);
+    assert.match(record.plugins[0].config.prefix, /你的记忆目录是/);
+    assert.ok(!record.plugins.some((plugin) => plugin.name === '@deepseek-ai/dsh-tool-pwsh'));
+    assert.equal(env.registered.size, 0);
   } finally { await env.dispose(); fs.rmSync(env.root, { recursive: true, force: true }); }
 });
 
@@ -195,17 +229,19 @@ test('missing memoryMode defaults to self and only enablePwsh adds the Windows P
     const stateJson = JSON.parse(state.text);
     assert.equal(stateJson.defaultMemoryMode, 'self');
     assert.equal(stateJson.characters[0].memoryMode, 'self');
+    assert.equal(stateJson.characters[0].presetMode, 'pure');
+    assert.equal(stateJson.characters[0].capabilities.pwsh, false);
     assert.match(stateJson.characters[0].persona, /你的记忆目录是/);
-    const record = env.registered.get('one');
-    assert.ok(!record.definition.plugins.some((plugin) => plugin.name === '@deepseek-ai/dsh-tool-pwsh'));
+    const record = presetOf(env, 'one');
+    assert.ok(!record.plugins.some((plugin) => plugin.name === '@deepseek-ai/dsh-tool-pwsh'));
 
     const env2 = freshEnv('hub-enable-pwsh-', [char('two', '二号', '人设二', path.join(os.tmpdir(), 'hub-enable-pwsh-mem'))]);
     try {
       await apply(env2.ctx, { dataFile: env2.dataFile, enablePwsh: true, defaultMemoryMode: 'xingxi' });
-      const rec2 = env2.registered.get('two');
-      const hasPwsh = rec2.definition.plugins.some((plugin) => plugin.name === '@deepseek-ai/dsh-tool-pwsh');
+      const rec2 = presetOf(env2, 'two');
+      const hasPwsh = rec2.plugins.some((plugin) => plugin.name === '@deepseek-ai/dsh-tool-pwsh');
       assert.equal(hasPwsh, process.platform === 'win32');
-      assert.doesNotMatch(rec2.definition.plugins[0].config.prefix, /你的记忆目录是|当天的事写进/);
+      assert.doesNotMatch(rec2.plugins[0].config.prefix, /你的记忆目录是|当天的事写进/);
       const state2 = JSON.parse((await request(env2.handler(), 'GET', '/dsh-character-hub/api/state')).text);
       assert.equal(state2.defaultMemoryMode, 'xingxi');
       assert.equal(state2.characters[0].memoryMode, 'xingxi');
@@ -244,9 +280,9 @@ test('xingxi characters store a path, strip known auto-memory blocks, and never 
     }));
     assert.equal(r2.status, 200, r2.text);
     assert.equal(fs.existsSync(missingDir), false);
-    const rec = env.registered.get('star2');
-    assert.doesNotMatch(rec.definition.plugins[0].config.prefix, /你的记忆目录是|当天的事写进/);
-    assert.match(rec.definition.plugins[0].config.prefix, /另一份人设/);
+    const rec = presetOf(env, 'star2');
+    assert.doesNotMatch(rec.plugins[0].config.prefix, /你的记忆目录是|当天的事写进/);
+    assert.match(rec.plugins[0].config.prefix, /另一份人设/);
     const bad = await request(h, 'POST', '/dsh-character-hub/api/save', JSON.stringify({
       character: { id: 'bad', name: '坏', persona: 'p', memoryDir: path.join(env.root, 'm'), memoryMode: 'unknown' },
     }));
@@ -255,7 +291,7 @@ test('xingxi characters store a path, strip known auto-memory blocks, and never 
   } finally { await env.dispose(); fs.rmSync(env.root, { recursive: true, force: true }); }
 });
 
-test('changing only memoryMode re-registers the preset and switching back to self prepares missing files without overwriting', async () => {
+test('changing only memoryMode regenerates the native preset and switching back to self prepares missing files without overwriting', async () => {
   const env = freshEnv('hub-switch-', []);
   try {
     await apply(env.ctx, { dataFile: env.dataFile });
@@ -266,7 +302,7 @@ test('changing only memoryMode re-registers the preset and switching back to sel
       character: { id: 'mode', name: '模式', persona: '稳定人设', memoryDir: memDir, memoryMode: 'self' },
     }));
     assert.equal(first.status, 200, first.text);
-    const before = env.registered.get('mode').definition;
+    const before = JSON.stringify(presetOf(env, 'mode').plugins[0].config.prefix);
     const toX = await request(h, 'POST', '/dsh-character-hub/api/save', JSON.stringify({
       character: { id: 'mode', memoryMode: 'xingxi' },
     }));
@@ -274,8 +310,8 @@ test('changing only memoryMode re-registers the preset and switching back to sel
     const jsonX = JSON.parse(toX.text);
     assert.equal(jsonX.modeChanged, true);
     assert.equal(jsonX.previousMode, 'self');
-    const afterX = env.registered.get('mode').definition;
-    assert.notEqual(afterX, before);
+    const afterX = presetOf(env, 'mode');
+    assert.notEqual(JSON.stringify(afterX.plugins[0].config.prefix), before);
     assert.doesNotMatch(afterX.plugins[0].config.prefix, /你的记忆目录是|当天的事写进/);
     assert.match(afterX.plugins[0].config.prefix, /稳定人设/);
     assert.ok(fs.existsSync(path.join(memDir, '记忆卡.md')));
@@ -292,7 +328,7 @@ test('changing only memoryMode re-registers the preset and switching back to sel
     assert.equal(jsonSelf.previousMode, 'xingxi');
     assert.equal(fs.readFileSync(path.join(memDir, '记忆卡.md'), 'utf8'), '我改过的卡');
     assert.equal(fs.readFileSync(path.join(memDir, '日记', '2026-01-01.md'), 'utf8'), '我的日记');
-    const afterSelf = env.registered.get('mode').definition;
+    const afterSelf = presetOf(env, 'mode');
     assert.match(afterSelf.plugins[0].config.prefix, /你的记忆目录是/);
     assert.equal((afterSelf.plugins[0].config.prefix.match(/思考也用中文组织/g) || []).length, 1);
   } finally { await env.dispose(); fs.rmSync(env.root, { recursive: true, force: true }); }
@@ -395,29 +431,161 @@ test('Chinese thinking rule is inserted once and respects existing wording', () 
   assert.match(plain, /只有人设。\n\n- 思考也用中文组织/);
 });
 
-test('disposing while register() is in flight unregisters the late registration', async () => {
-  const env = freshEnv('hub-late-', [char('one', '一号', '人设一', path.join(os.tmpdir(), 'hub-late-mem'))], { registerDelay: 40 });
+test('pure preset keeps the role-play toolset minimal and restricts inherited Host tools', async () => {
+  const env = freshEnv('hub-pure-', [char('one', '一号', '人设一', path.join(os.tmpdir(), 'hub-pure-mem'))]);
   try {
-    const applying = apply(env.ctx, { dataFile: env.dataFile });
-    // apply() registers tools/effect synchronously before waiting on the preset mount.
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    await env.dispose();
-    await applying;
-    assert.equal(env.registered.size, 0);
-    assert.ok(env.unregistered >= 1);
-  } finally { fs.rmSync(env.root, { recursive: true, force: true }); }
+    await apply(env.ctx, { dataFile: env.dataFile, enablePwsh: false });
+    const preset = presetOf(env, 'one');
+    const names = preset.plugins.map((plugin) => plugin.name);
+    assert.ok(names.includes('@deepseek-ai/dsh-persona'));
+    assert.ok(names.includes('@deepseek-ai/dsh-tool-fs'));
+    assert.ok(names.includes('@deepseek-ai/dsh-tool-fs-search'));
+    assert.ok(names.includes('@deepseek-ai/dsh-time-context'));
+    const prunerGroup = preset.plugins.find((plugin) => plugin.id === 'character-compaction');
+    assert.ok(prunerGroup);
+    assert.equal(prunerGroup.group, true);
+    assert.deepEqual(prunerGroup.isolate, { toolResultPruner: true });
+    assert.equal(prunerGroup.config[0].name, '@deepseek-ai/dsh-compaction-tool-result-pruner');
+    assert.ok(!names.includes('@deepseek-ai/dsh-tool-pwsh'));
+    assert.ok(!names.includes('@deepseek-ai/dsh-agent-instructions'));
+    assert.ok(!names.includes('@deepseek-ai/dsh-tool-skill'));
+    assert.ok(!names.includes('@deepseek-ai/dsh-tool-web'));
+    assert.ok(!names.includes('@deepseek-ai/dsh-tool-subagent'));
+    const policy = preset.plugins.find((plugin) => plugin.id === 'character-tool-policy');
+    assert.ok(policy);
+    assert.match(policy.name, /tool-policy\.mjs$/);
+    assert.deepEqual(policy.config.allow, ['xingxi', 'xingxi_read']);
+    assert.ok(policy.config.deny.includes('draw_meme'));
+    assert.ok(policy.config.deny.includes('character_hub_list'));
+    assert.ok(!policy.config.deny.includes('xingxi'));
+    assert.ok(fs.existsSync(path.join(env.root, 'presets-bundle', 'tool-policy.mjs')));
+    assert.ok(fs.existsSync(path.join(env.root, 'presets-bundle', 'package.json')));
+  } finally { await env.dispose(); fs.rmSync(env.root, { recursive: true, force: true }); }
 });
 
-test('preset activation failures from agentPresets.list() surface as presetError', async () => {
-  const env = freshEnv('hub-health-', [char('one', '一号', '人设一', path.join(os.tmpdir(), 'hub-health-mem'))]);
+test('custom capabilities persist and select only the requested tool and context groups', async () => {
+  const env = freshEnv('hub-custom-', []);
   try {
     await apply(env.ctx, { dataFile: env.dataFile });
-    const record = env.registered.get('one');
-    record.broken = 'mount failed';
-    // The plugin schedules a health check after apply() finishes.
-    await new Promise((resolve) => setTimeout(resolve, 160));
-    const list = await env.tools.get('character_hub_list').execute({});
-    assert.equal(list.ok, true);
-    assert.match(list.text, /预设激活失败：mount failed/);
+    const r = await request(env.handler(), 'POST', '/dsh-character-hub/api/save', JSON.stringify({
+      createOnly: true,
+      character: {
+        id: 'work', name: '工作角', persona: '稳定人设', memoryDir: path.join(env.root, 'work-mem'),
+        memoryMode: 'xingxi', presetMode: 'custom',
+        capabilities: {
+          fileTools: true, fsSearch: false, pwsh: false, time: false, agentInstructions: true,
+          skills: true, web: true, subagents: true, extras: true, xingxi: false,
+        },
+      },
+    }));
+    assert.equal(r.status, 200, r.text);
+    const saved = JSON.parse(fs.readFileSync(env.dataFile, 'utf8')).characters[0];
+    assert.equal(saved.presetMode, 'custom');
+    assert.equal(saved.capabilities.web, true);
+    assert.equal(saved.capabilities.fsSearch, false);
+    const preset = presetOf(env, 'work');
+    const names = preset.plugins.map((plugin) => plugin.name);
+    for (const expected of ['@deepseek-ai/dsh-tool-fs', '@deepseek-ai/dsh-agent-instructions',
+      '@deepseek-ai/dsh-skill-filesystem', '@deepseek-ai/dsh-tool-skill', '@deepseek-ai/dsh-tool-web',
+      '@deepseek-ai/dsh-tool-subagent-control', '@deepseek-ai/dsh-tool-subagent',
+      '@deepseek-ai/dsh-tool-ask-user', '@deepseek-ai/dsh-tool-todo', '@deepseek-ai/dsh-tool-goal']) {
+      assert.ok(names.includes(expected), expected);
+    }
+    assert.ok(!names.includes('@deepseek-ai/dsh-tool-fs-search'));
+    assert.ok(!names.includes('@deepseek-ai/dsh-time-context'));
+    assert.ok(!names.includes('@deepseek-ai/dsh-tool-pwsh'));
+    const policy = preset.plugins.find((plugin) => plugin.id === 'character-tool-policy');
+    assert.deepEqual(policy.config.allow, []);
+    assert.ok(policy.config.deny.includes('xingxi'));
+    const bad = await request(env.handler(), 'POST', '/dsh-character-hub/api/save', JSON.stringify({
+      character: { id: 'bad', name: '坏', persona: 'p', memoryDir: path.join(env.root, 'bad-mem'), presetMode: 'unknown' },
+    }));
+    assert.equal(bad.status, 400);
+    assert.match(bad.text, /预设模式只能是/);
   } finally { await env.dispose(); fs.rmSync(env.root, { recursive: true, force: true }); }
+});
+
+test('disabling a character removes its native preset; bundle write failure surfaces as presetError without losing the character', async () => {
+  const env = freshEnv('hub-native-life-', [
+    char('one', '一号', '人设一', path.join(os.tmpdir(), 'hub-native-one')),
+    char('two', '二号', '人设二', path.join(os.tmpdir(), 'hub-native-two')),
+  ]);
+  try {
+    await apply(env.ctx, { dataFile: env.dataFile });
+    assert.ok(presetOf(env, 'one'));
+    assert.ok(presetOf(env, 'two'));
+    const r = await request(env.handler(), 'POST', '/dsh-character-hub/api/save', JSON.stringify({ character: { id: 'one', enabled: false } }));
+    assert.equal(r.status, 200, r.text);
+    assert.equal(presetOf(env, 'one'), undefined);
+    assert.ok(presetOf(env, 'two'));
+
+    const blocked = freshEnv('hub-native-blocked-', [char('x', 'X', '人设', path.join(os.tmpdir(), 'hub-native-x'))]);
+    blocked.patchFile = path.join(blocked.root, 'not-a-dir');
+    fs.writeFileSync(blocked.patchFile, 'occupied');
+    try {
+      await apply(blocked.ctx, { dataFile: blocked.dataFile, presetBundleDir: blocked.patchFile });
+      const state = JSON.parse((await request(blocked.handler(), 'GET', '/dsh-character-hub/api/state')).text);
+      assert.equal(state.ok, true);
+      assert.ok(state.characters[0].presetError);
+      const save = await request(blocked.handler(), 'POST', '/dsh-character-hub/api/save', JSON.stringify({
+        createOnly: true, character: { id: 'y', name: 'Y', persona: '人设二', memoryDir: path.join(blocked.root, 'y-mem') },
+      }));
+      const body = JSON.parse(save.text);
+      assert.equal(save.status, 200, save.text);
+      assert.ok(body.bundleWarning);
+      assert.ok(body.characters.some((c) => c.id === 'y'));
+    } finally { await blocked.dispose(); fs.rmSync(blocked.root, { recursive: true, force: true }); }
+  } finally { await env.dispose(); fs.rmSync(env.root, { recursive: true, force: true }); }
+});
+
+test('built-in modes clone the DSH preset plugins, swap only the persona, and resolve snapshot expressions', () => {
+  const raw = [
+    { id: 'persona', name: '@deepseek-ai/dsh-persona', config: { prefix: 'built-in prefix' } },
+    { id: 'tool-bash', name: '@deepseek-ai/dsh-tool-bash', disabled: "process.platform === 'win32'" },
+    { id: 'tool-pwsh', name: '@deepseek-ai/dsh-tool-pwsh', disabled: "process.platform !== 'win32'" },
+    { id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem', config: { customSkillDirs: ["process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json'), 'skills')"] } },
+    { id: 'tool-plugin-manager', name: '@deepseek-ai/dsh-plugin-manager/tools', disabled: "!ctx.get('profileContext')" },
+  ];
+  const patch = renderPresetBundle([{
+    id: 'echo', name: '回声', description: '测试', persona: '回声人设', presetMode: 'cordis',
+    order: 5, enabled: true,
+  }], {
+    builtinPlugins: { cordis: raw },
+    personas: { echo: '回声人设' },
+    platform: 'win32', hasProfileContext: true, skillsDir: 'C:/dsh/skills',
+  });
+  const row = YAML.parse(patch, { logLevel: 'silent' })[0].insert[0].config;
+  assert.equal(row.id, 'echo');
+  assert.equal(row.plugins[0].config.prefix, '回声人设');
+  assert.equal(row.plugins[1].disabled, true);
+  assert.equal(row.plugins[2].disabled, false);
+  assert.deepEqual(row.plugins[3].config.customSkillDirs, ['C:/dsh/skills']);
+  assert.equal(row.plugins[4].disabled, false);
+  assert.equal(raw[0].config.prefix, 'built-in prefix');
+  assert.equal(typeof raw[1].disabled, 'string');
+  assert.throws(() => renderPresetBundle([{
+    id: 'echo', name: '回声', persona: '回声人设', presetMode: 'standard', enabled: true,
+  }], { builtinPlugins: {} }), /快照不可用/);
+});
+
+test('generated bundle uses block-style YAML that the market can scan and preserves tricky text', () => {
+  const tricky = '第一行\n\n  缩进 # 不是注释: "引号" \\ 反斜杠\n结尾  ';
+  const patch = renderPresetBundle([
+    { id: 'z', name: '角:色 #1', description: '含 # 与:冒号', persona: tricky, order: 1, enabled: true, memoryMode: 'self', memoryDir: 'D:/m' },
+    { id: 'a', name: '第二', description: '', persona: '第二人设', order: 2, enabled: true, memoryMode: 'xingxi', memoryDir: 'D:/m2' },
+  ], {
+    enablePwsh: false, platform: 'win32', hostTools: [], skillsDir: undefined,
+  });
+  const body = patch.slice(patch.indexOf('\n') + 1);
+  assert.ok(body.startsWith('- insert:\n'), 'patch body must start with block-style insert');
+  assert.ok(!body.trimStart().startsWith('['), 'patch body must not be a JSON flow array');
+  assert.equal(body.split(/\r?\n/).filter((line) => /^ {4}- id: "preset-/.test(line)).length, 2);
+  const rows = YAML.parse(patch, { logLevel: 'silent' });
+  const z = rows.find((row) => row.insert[0].config.id === 'z').insert[0].config;
+  assert.equal(z.name, '角:色 #1');
+  assert.equal(z.description, '含 # 与:冒号');
+  assert.equal(z.plugins.find((plugin) => plugin.id === 'persona').config.prefix, tricky);
+  const a = rows.find((row) => row.insert[0].config.id === 'a').insert[0].config;
+  assert.equal(a.description, undefined);
+  assert.equal(a.plugins.find((plugin) => plugin.id === 'persona').config.prefix, '第二人设');
 });

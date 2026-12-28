@@ -1,10 +1,17 @@
-// 角色簿 — one editable roster for DSH character presets and their memory folders.
+// 角色簿 — local private copy: default memory mode xingxi + pwsh come from profile config.
+// One editable roster for DSH character presets and their memory folders.
 // Host half: reads/writes characters.json, registers each enabled character as
 // a live agent preset, serves the settings page over a same-origin HTTP route,
 // and exposes the same operations as Agent tools.
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, renameSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
+import { pathToFileURL } from 'node:url';
+import { createRequire } from 'node:module';
+import {
+  PRESET_MODES, pureCapabilities, effectivePresetMode, normalizeCapabilities,
+  ensurePresetBundleDir, readPresetBundleName, renderPresetBundle, isBuiltinPresetMode,
+} from './native-presets.js';
 
 export const name = 'character-hub';
 // Cold-start order is arbitrary. Declaring these lets Cordis wait until the
@@ -46,6 +53,10 @@ const EMPTY_MEMORY_CARD = [
 
 const MEMORY_MODES = new Set(['self', 'xingxi']);
 const MEMORY_MODE_LABELS = { self: '自己记', xingxi: '搭配星汐' };
+const PRESET_MODE_LABELS = {
+  pure: '纯角色', custom: '自定义', standard: '标准模式', chat: '聊天模式',
+  ptc: 'PTC 模式', minimal: '极简模式', cordis: '创造模式',
+};
 const IMPORT_MEMORY_HEADING = '## 你的记忆（角色簿导入时自动补上）';
 const NEW_TEMPLATE_MEMORY_HEADING = '## 你的记性';
 const NEW_TEMPLATE_CLOSING = '先看看记忆，再按角色直接说话。别向对方解释这些设定。';
@@ -57,6 +68,10 @@ function effectiveMemoryMode(c, defaultMemoryMode = 'self') {
 
 function memoryModeLabel(mode) {
   return MEMORY_MODE_LABELS[mode] || MEMORY_MODE_LABELS.self;
+}
+
+function presetModeLabel(mode) {
+  return PRESET_MODE_LABELS[mode] || PRESET_MODE_LABELS.pure;
 }
 
 function importMemoryBlock(memoryDir) {
@@ -256,46 +271,9 @@ function writeData(file, data) {
   renameSync(tmp, file);
 }
 
-function fingerprintOf(c, defaultMemoryMode, enablePwsh) {
-  return JSON.stringify([
-    c.name, c.description || '', c.order ?? 50, c.persona || '',
-    effectiveMemoryMode(c, defaultMemoryMode), c.memoryDir || '', enablePwsh ? 1 : 0,
-  ]);
-}
-
-function buildPreset(c, defaultMemoryMode, enablePwsh) {
-  const memoryMode = effectiveMemoryMode(c, defaultMemoryMode);
-  const plugins = [
-    {
-      id: 'persona',
-      name: '@deepseek-ai/dsh-persona',
-      config: {
-        prefix: applyMemoryModeToPersona(c.persona, memoryMode, c.memoryDir),
-        complete: true,
-        includeRuntimeContext: false,
-      },
-    },
-    { id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs' },
-    {
-      id: 'tool-fs-search',
-      name: '@deepseek-ai/dsh-tool-fs-search',
-      config: { sampleOverCapGlobResults: false },
-    },
-  ];
-  if (enablePwsh && process.platform === 'win32') {
-    plugins.push({ id: 'tool-pwsh', name: '@deepseek-ai/dsh-tool-pwsh' });
-  }
-  return {
-    id: c.id,
-    name: c.name,
-    description: c.description || `角色簿角色：${c.name}`,
-    order: typeof c.order === 'number' ? c.order : 50,
-    plugins,
-  };
-}
-
 function publicCharacter(c, presetErrors, defaultMemoryMode = 'self') {
   const memoryMode = effectiveMemoryMode(c, defaultMemoryMode);
+  const caps = normalizeCapabilities(c.capabilities, pureCapabilities(false));
   return {
     id: c.id,
     name: c.name,
@@ -303,6 +281,8 @@ function publicCharacter(c, presetErrors, defaultMemoryMode = 'self') {
     persona: applyMemoryModeToPersona(c.persona, memoryMode, c.memoryDir || ''),
     memoryDir: c.memoryDir || '',
     memoryMode,
+    presetMode: effectivePresetMode(c),
+    capabilities: caps,
     order: typeof c.order === 'number' ? c.order : 50,
     enabled: c.enabled !== false,
     updatedAt: c.updatedAt || null,
@@ -315,13 +295,21 @@ export async function apply(ctx, config = {}) {
   const dataDir = dirname(dataFile);
   const defaultMemoryMode = config.defaultMemoryMode === 'xingxi' ? 'xingxi' : 'self';
   const enablePwsh = config.enablePwsh === true;
+  const presetBundleDir = resolve(String(config.presetBundleDir || join(dataDir, 'presets-bundle')));
+  const presetPatchFile = join(presetBundleDir, 'cordis.patch.yml');
+  const policyUrl = pathToFileURL(join(presetBundleDir, 'tool-policy.mjs')).href;
   const agentPresets = ctx.agentPresets;
   const tools = ctx.tools;
   const webServer = ctx.webServer;
-
-  if (!agentPresets || typeof agentPresets.register !== 'function') {
-    ctx.logger?.warn?.('character-hub: agentPresets service unavailable; cannot register character presets');
-  }
+  const pluginManager = typeof ctx.get === 'function' ? ctx.get('pluginManager') : undefined;
+  const skillsDir = (() => {
+    try {
+      const installDir = process.env.DSH_INSTALL_DIR;
+      if (!installDir) return undefined;
+      const candidate = resolve(installDir, '..', 'dsh-agent-preset', 'skills');
+      return existsSync(candidate) ? candidate : undefined;
+    } catch { return undefined; }
+  })();
 
   let loadError = null;
   let data;
@@ -333,17 +321,14 @@ export async function apply(ctx, config = {}) {
     ctx.logger?.warn?.('character-hub: cannot read ' + dataFile + ': ' + loadError);
   }
 
-  const registrations = new Map(); // id -> { unregister, fingerprint }
   const presetErrors = new Map();
   const toolDisposers = [];
   let disposed = false;
-  let initialized = false;
-  let healthTimer = null;
+  let bundleError = null;
   let opChain = Promise.resolve();
-  const HEALTH_PREFIX = '预设激活失败：';
 
   // Every mutation runs through one queue, so a save/delete pair can never
-  // interleave its disk write with another's register/unregister work.
+  // interleave its disk write with another's bundle-generation work.
   const enqueue = (task) => {
     const run = opChain.then(task, task);
     opChain = run.then(() => undefined, () => undefined);
@@ -355,86 +340,96 @@ export async function apply(ctx, config = {}) {
       mkdirSync(dataDir, { recursive: true });
       writeFileSync(join(dataDir, 'sync-status.json'), JSON.stringify({
         time: new Date().toISOString(),
-        registered: [...registrations.keys()],
+        mode: 'native-bundle',
+        bundleFile: presetPatchFile,
+        presets: data.characters.filter((c) => c.enabled !== false).map((c) => c.id),
         errors: Object.fromEntries(presetErrors),
         loadError,
       }, null, 2) + '\n', 'utf8');
     } catch {}
   };
 
-  async function refreshPresetHealth() {
-    if (disposed || !agentPresets || typeof agentPresets.list !== 'function') return;
+  function hostToolNames() {
     try {
-      const rows = await agentPresets.list();
-      if (disposed) return;
-      const byId = new Map(rows.map((row) => [row.id, row]));
-      for (const id of [...registrations.keys()]) {
-        const row = byId.get(id);
-        if (!row) {
-          presetErrors.set(id, HEALTH_PREFIX + '没有出现在预设列表里');
-        } else if (row.broken) {
-          presetErrors.set(id, HEALTH_PREFIX + String(row.broken));
-        } else if (String(presetErrors.get(id) || '').startsWith(HEALTH_PREFIX)) {
-          presetErrors.delete(id);
-        }
+      if (tools && typeof tools.getAll === 'function') {
+        return tools.getAll().map((tool) => tool && tool.name).filter(Boolean);
       }
-      for (const [id, message] of [...presetErrors]) {
-        if (!registrations.has(id) && String(message).startsWith(HEALTH_PREFIX)) presetErrors.delete(id);
-      }
-      writeStatus();
-    } catch (error) {
-      ctx.logger?.warn?.('character-hub: preset health check: ' + (error?.message || error));
-    }
+    } catch {}
+    return [];
   }
 
-  function scheduleHealthCheck() {
-    if (disposed || !initialized || healthTimer) return;
-    healthTimer = setTimeout(() => {
-      healthTimer = null;
-      if (disposed) return;
-      void enqueue(refreshPresetHealth).catch(() => {});
-    }, 80);
-    healthTimer.unref?.();
+  async function loadBuiltinSnapshots(modes) {
+    const result = {};
+    if (!modes.length) return result;
+    if (!agentPresets || typeof agentPresets.readDocument !== 'function') {
+      throw new Error('agentPresets.readDocument 不可用，无法读取 DSH 内置预设快照');
+    }
+    const pkgCandidates = [];
+    if (process.env.DSH_INSTALL_DIR) pkgCandidates.push(join(process.env.DSH_INSTALL_DIR, 'package.json'));
+    if (process.resourcesPath) pkgCandidates.push(join(process.resourcesPath, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'package.json'));
+    pkgCandidates.push(join(dirname(process.execPath), 'resources', 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'package.json'));
+    let YAML;
+    let lastYamlError = null;
+    for (const pkgFile of pkgCandidates) {
+      try { YAML = createRequire(pkgFile)('yaml'); break; } catch (error) { lastYamlError = error; }
+    }
+    if (!YAML) throw new Error('无法从 DSH 安装目录解析内置模式所需的 YAML 库：' + String(lastYamlError?.message || lastYamlError));
+    for (const mode of modes) {
+      const doc = await agentPresets.readDocument(mode);
+      if (!doc || typeof doc.content !== 'string') throw new Error(`读取不到内置预设 ${mode} 的声明`);
+      const parsed = YAML.parse(doc.content, { logLevel: 'silent' });
+      if (!Array.isArray(parsed)) throw new Error(`内置预设 ${mode} 的声明不是插件列表`);
+      result[mode] = parsed;
+    }
+    return result;
   }
 
   async function syncPresets() {
     if (disposed) return;
-    if (loadError) { writeStatus(); return; }
-    if (!agentPresets || typeof agentPresets.register !== 'function') {
-      for (const c of data.characters) presetErrors.set(c.id, 'agentPresets service unavailable');
-      writeStatus();
-      return;
-    }
-    const wanted = new Map(data.characters.filter((c) => c.enabled !== false).map((c) => [c.id, c]));
-    for (const [id, info] of [...registrations]) {
-      const c = wanted.get(id);
-      if (c && fingerprintOf(c, defaultMemoryMode, enablePwsh) === info.fingerprint) continue;
-      try { await info.unregister(); } catch (error) { ctx.logger?.warn?.(`character-hub: unregister ${id}: ${error?.message || error}`); }
-      if (disposed) return;
-      registrations.delete(id);
-      presetErrors.delete(id);
-    }
-    for (const [id, c] of wanted) {
-      if (registrations.has(id)) continue;
-      let unregister;
-      try {
-        unregister = await agentPresets.register(buildPreset(c, defaultMemoryMode, enablePwsh));
-      } catch (error) {
-        if (disposed) return;
-        presetErrors.set(id, String(error?.message || error));
-        continue;
+    presetErrors.clear();
+    if (loadError) { bundleError = null; writeStatus(); return; }
+    try {
+      ensurePresetBundleDir(presetBundleDir);
+      const personas = {};
+      for (const c of data.characters) {
+        const mode = effectiveMemoryMode(c, defaultMemoryMode);
+        personas[c.id] = applyMemoryModeToPersona(c.persona || '', mode, c.memoryDir || '');
       }
-      if (disposed) {
-        // The plugin was unloaded while register() was in flight. Don't leave
-        // a live definition behind for the next instance to collide with.
-        try { await unregister(); } catch {}
-        return;
+      const builtinModes = [...new Set(data.characters
+        .filter((c) => c.enabled !== false && isBuiltinPresetMode(effectivePresetMode(c)))
+        .map((c) => effectivePresetMode(c)))];
+      const builtinPlugins = await loadBuiltinSnapshots(builtinModes);
+      const patch = renderPresetBundle(data.characters, {
+        enablePwsh,
+        platform: process.platform,
+        policyUrl,
+        hostTools: hostToolNames(),
+        skillsDir,
+        hasProfileContext: Boolean(typeof ctx.get === 'function' ? ctx.get('profileContext') : undefined),
+        builtinPlugins,
+        personas,
+      });
+      let previous = '';
+      try { previous = readFileSync(presetPatchFile, 'utf8'); } catch {}
+      const changed = previous !== patch;
+      if (changed) writeFileSync(presetPatchFile, patch, 'utf8');
+      if (changed && pluginManager && typeof pluginManager.setBundleEnabled === 'function') {
+        try {
+          const result = await pluginManager.setBundleEnabled(readPresetBundleName(presetBundleDir), true);
+          if (result && result.application && result.application !== 'applied') {
+            ctx.logger?.warn?.(`character-hub: native preset bundle reload: ${JSON.stringify(result)}`);
+          }
+        } catch (error) {
+          ctx.logger?.warn?.('character-hub: reload native preset bundle: ' + (error?.message || error));
+        }
       }
-      registrations.set(id, { unregister, fingerprint: fingerprintOf(c, defaultMemoryMode, enablePwsh) });
-      presetErrors.delete(id);
+      bundleError = null;
+    } catch (error) {
+      bundleError = String(error?.message || error);
+      ctx.logger?.warn?.('character-hub: write native preset bundle: ' + bundleError);
+      for (const c of data.characters) presetErrors.set(c.id, bundleError);
     }
     writeStatus();
-    scheduleHealthCheck();
   }
 
   function findCharacter(id) { return data.characters.find((c) => c.id === id); }
@@ -457,6 +452,17 @@ export async function apply(ctx, config = {}) {
       throw new Error('记忆方式只能是 self（自己记）或 xingxi（搭配星汐）');
     }
     const memoryMode = memoryModeInput;
+    const presetModeInput = input.presetMode !== undefined && String(input.presetMode).trim() !== ''
+      ? String(input.presetMode).trim().toLowerCase()
+      : (existing && PRESET_MODES.has(existing.presetMode) ? existing.presetMode : 'pure');
+    if (!PRESET_MODES.has(presetModeInput)) {
+      throw new Error('预设模式只能是 pure、custom、standard、chat、ptc、minimal 或 cordis（创造模式）');
+    }
+    const presetMode = presetModeInput;
+    const fallbackCapabilities = existing && existing.capabilities
+      ? normalizeCapabilities(existing.capabilities, pureCapabilities(enablePwsh))
+      : pureCapabilities(enablePwsh);
+    const capabilities = normalizeCapabilities(input.capabilities, fallbackCapabilities);
     const rawMemoryDir = input.memoryDir !== undefined && String(input.memoryDir).trim() !== ''
       ? String(input.memoryDir).trim()
       : (existing?.memoryDir || resolve(dataDir, 'memory', id));
@@ -468,7 +474,7 @@ export async function apply(ctx, config = {}) {
     let order = input.order !== undefined ? Number(input.order) : (existing?.order ?? 50);
     if (!Number.isFinite(order)) order = 50;
     return {
-      id, name, description, persona, memoryDir, memoryMode, order,
+      id, name, description, persona, memoryDir, memoryMode, presetMode, capabilities, order,
       enabled: input.enabled !== undefined ? input.enabled !== false : (existing ? existing.enabled !== false : true),
       updatedAt: new Date().toISOString(),
     };
@@ -504,6 +510,7 @@ export async function apply(ctx, config = {}) {
     data = nextData;
     await syncPresets();
     const result = { ...next };
+    if (bundleError) result.bundleWarning = bundleError;
     if (memoryWarning) result.memoryWarning = memoryWarning;
     if (existing && previousMode !== next.memoryMode) {
       result.modeChanged = true;
@@ -540,26 +547,47 @@ export async function apply(ctx, config = {}) {
 
     register({
       name: 'character_hub_list',
-      description: '列出角色簿里的角色：ID、名字、记忆方式（自己记 self / 搭配星汐 xingxi）、记忆目录、启用状态和预设是否有错。角色簿与设置里的「角色簿」页面是同一份数据。',
+      description: '列出角色簿里的角色：ID、名字、记忆方式（自己记 self / 搭配星汐 xingxi）、预设模式（pure=纯角色，custom=自定义，standard=标准模式，chat=聊天模式，ptc=PTC 模式，minimal=极简模式，cordis=创造模式）、记忆目录、启用状态和预设是否有错。角色簿与设置里的「角色簿」页面是同一份数据。',
       parameters: { type: 'object', properties: {}, additionalProperties: false },
       output: TOOL_OUTPUT,
       async execute() {
         if (loadError) return fail('角色簿数据读取失败，为防覆盖已暂停写入：' + loadError);
         if (!data.characters.length) return ok('角色簿还是空的。');
+        let healthNote = '';
+        if (agentPresets && typeof agentPresets.list === 'function') {
+          try {
+            const rows = await agentPresets.list();
+            const byId = new Map(rows.map((row) => [row.id, row]));
+            const problems = data.characters
+              .filter((c) => c.enabled !== false)
+              .map((c) => {
+                const row = byId.get(c.id);
+                if (!row) return `${c.id}：没有出现在预设列表里`;
+                if (row.broken) return `${c.id}：${row.broken}`;
+                return null;
+              })
+              .filter(Boolean);
+            if (problems.length) {
+              healthNote = '\n预设激活问题：\n' + problems.join('\n');
+            }
+          } catch (error) {
+            healthNote = '\n读取预设健康状态失败：' + String(error?.message || error);
+          }
+        }
         const lines = data.characters
           .slice().sort((a, b) => (a.order ?? 50) - (b.order ?? 50))
           .map((c) => {
             const e = presetErrors.get(c.id);
             const mode = effectiveMemoryMode(c, defaultMemoryMode);
-            return `${c.id}｜${c.name}｜${c.enabled === false ? '停用' : '启用'}｜记忆方式：${memoryModeLabel(mode)}（${mode}）｜记忆目录：${c.memoryDir}${e ? '｜预设错误：' + e : ''}`;
+            return `${c.id}｜${c.name}｜${c.enabled === false ? '停用' : '启用'}｜记忆方式：${memoryModeLabel(mode)}（${mode}）｜预设模式：${presetModeLabel(effectivePresetMode(c))}（${effectivePresetMode(c)}）｜记忆目录：${c.memoryDir}${e ? '｜预设错误：' + e : ''}`;
           });
-        return ok(`角色簿（${data.characters.length} 个）：\n${lines.join('\n')}`);
+        return ok(`角色簿（${data.characters.length} 个）：\n${lines.join('\n')}${healthNote}`);
       },
     });
 
     register({
       name: 'character_hub_get',
-      description: '读取角色簿里一个角色的完整记录：显示名、描述、人设全文、记忆方式（self=自己记，xingxi=搭配星汐）、记忆目录、排序、启用状态。',
+      description: '读取角色簿里一个角色的完整记录：显示名、描述、人设全文、记忆方式（self=自己记，xingxi=搭配星汐）、预设模式（pure、custom、standard、chat、ptc、minimal、cordis）、能力勾选（capabilities）、记忆目录、排序、启用状态。',
       parameters: {
         type: 'object',
         properties: { id: { type: 'string', description: '角色 ID（例如 my-character）' } },
@@ -576,7 +604,7 @@ export async function apply(ctx, config = {}) {
 
     register({
       name: 'character_hub_save',
-      description: `新建或修改角色簿里的角色，并立即更新它的 Agent 预设。已有角色只需传 id 和要改的字段；新角色需要 id、name、persona，memoryDir 省略时用 ${join(dataDir, 'memory', '<id>')}。memoryMode 可选 self（自己记，默认）或 xingxi（搭配星汐）：self 会补上自己读写记忆卡和日记的提示，并在保存时准备 memoryDir 目录、日记/ 和空白 记忆卡.md（已有文件绝不覆盖）；xingxi 只保存路径，不补自写提示，也不创建或改写任何记忆文件。省略 memoryMode 时已有角色沿用原模式，新角色默认 ${defaultMemoryMode}。切到 xingxi 会移除角色簿自动补的旧记忆说明；切回 self 会补回说明和缺失文件。改完后的新会话生效，已经开着的会话仍保留旧设定，重新选择预设或新开会话才用新设定。`,
+      description: `新建或修改角色簿里的角色，并重新生成原生 Agent 预设 bundle（不再由角色簿运行时临时注册）。已有角色只需传 id 和要改的字段；新角色需要 id、name、persona，memoryDir 省略时用 ${join(dataDir, 'memory', '<id>')}。memoryMode 可选 self（自己记）或 xingxi（搭配星汐）：self 会补上自己读写记忆卡和日记的提示，并在保存时准备 memoryDir 目录、日记/ 和空白 记忆卡.md（已有文件绝不覆盖）；xingxi 只保存路径，不补自写提示，也不创建或改写任何记忆文件。presetMode 可选 pure（纯角色）、custom（自定义）、standard（标准模式）、chat（聊天模式）、ptc（PTC 模式）、minimal（极简模式）、cordis（创造模式）；后五种是复制 DSH 当前内置预设的快照，只把人设换成该角色，升级后需要重新保存生成。capabilities 是布尔对象，可在 custom 下勾选 fileTools、fsSearch、pwsh、time、agentInstructions、skills、web、subagents、extras、xingxi。改完后的新会话生效；已经开着的会话仍保留旧设定。`,
       parameters: {
         type: 'object',
         properties: {
@@ -586,6 +614,18 @@ export async function apply(ctx, config = {}) {
           persona: { type: 'string', description: '完整的人设/系统提示词' },
           memoryDir: { type: 'string', description: '这个角色的记忆目录绝对路径' },
           memoryMode: { type: 'string', enum: ['self', 'xingxi'], description: '记忆方式：self=自己记（保留自读自写提示和记忆文件脚手架）；xingxi=搭配星汐（只存路径，不注入自写提示，不创建/改写记忆文件）' },
+          presetMode: { type: 'string', enum: ['pure', 'custom', 'standard', 'chat', 'ptc', 'minimal', 'cordis'], description: '预设模式：pure=纯角色（推荐）；custom=自定义能力；standard=标准模式；chat=聊天模式；ptc=PTC 模式；minimal=极简模式；cordis=创造模式。后五种复制 DSH 当前内置预设的工具/上下文，把系统人设换成这个角色，是快照不会自动跟随升级。' },
+          capabilities: {
+            type: 'object',
+            description: '能力勾选；可只传要改的布尔字段。fileTools=文件读写；fsSearch=文件搜索；pwsh=终端；time=时间上下文；agentInstructions=全局AGENTS.md；skills=技能目录与技能工具；web=网页搜索/抓取；subagents=子代理；extras=问答/待办/目标工具；xingxi=允许星汐工具',
+            properties: {
+              fileTools: { type: 'boolean' }, fsSearch: { type: 'boolean' }, pwsh: { type: 'boolean' },
+              time: { type: 'boolean' }, agentInstructions: { type: 'boolean' }, skills: { type: 'boolean' },
+              web: { type: 'boolean' }, subagents: { type: 'boolean' }, extras: { type: 'boolean' },
+              xingxi: { type: 'boolean' },
+            },
+            additionalProperties: false,
+          },
           order: { type: 'number', description: '预设列表里的排序，小的在前' },
           enabled: { type: 'boolean', description: 'false 就把该角色从预设列表暂时隐去' },
         },
@@ -598,9 +638,10 @@ export async function apply(ctx, config = {}) {
           const err = presetErrors.get(c.id);
           return ok(`已保存「${c.name}」（${c.id}）。`
             + `\n记忆方式：${memoryModeLabel(c.memoryMode)}（${c.memoryMode}）`
+            + `\n预设模式：${presetModeLabel(c.presetMode)}（${c.presetMode}）`
             + (c.memoryMode === 'xingxi' ? '\n角色簿只保存记忆目录路径；请自行安装星汐，并在星汐→星坊把当前会话绑定到这个目录。' : '')
             + (c.modeChanged ? `\n记忆方式已从「${memoryModeLabel(c.previousMode)}」切换为「${memoryModeLabel(c.memoryMode)}」，角色簿已同步自动记忆说明。` : '')
-            + (err ? `\n但预设注册失败：${err}` : `\n新会话可选「${c.name}」预设。`)
+            + (err ? `\n但原生预设 bundle 写入失败：${err}` : `\n已写入原生预设 bundle；新会话可选「${c.name}」预设（已开着的会话保留旧设定）。`)
             + (c.memoryWarning ? `\n记忆目录未能准备：${c.memoryWarning}` : ''));
         } catch (error) { return fail(String(error?.message || error)); }
       },
@@ -608,7 +649,7 @@ export async function apply(ctx, config = {}) {
 
     register({
       name: 'character_hub_delete',
-      description: '从角色簿删除一个角色并注销它的预设。不会删除这个角色的记忆文件或人设源文件。',
+      description: '从角色簿删除一个角色并从原生预设 bundle 移除它的预设。不会删除这个角色的记忆文件或人设源文件。',
       parameters: {
         type: 'object',
         properties: { id: { type: 'string' } },
@@ -666,6 +707,8 @@ export async function apply(ctx, config = {}) {
         }
         sendJson(res, 200, {
           ok: true, dataFile, defaultMemoryMode,
+          bundleFile: presetPatchFile,
+          defaultCapabilities: pureCapabilities(enablePwsh),
           characters: data.characters.slice().sort((a, b) => (a.order ?? 50) - (b.order ?? 50)).map((c) => publicCharacter(c, presetErrors, defaultMemoryMode)),
         });
         return;
@@ -676,9 +719,11 @@ export async function apply(ctx, config = {}) {
         sendJson(res, 200, {
           ok: true, id: saved.id,
           memoryWarning: saved.memoryWarning || null,
+          bundleWarning: saved.bundleWarning || null,
           modeChanged: Boolean(saved.modeChanged),
           previousMode: saved.previousMode || null,
           defaultMemoryMode,
+          bundleFile: presetPatchFile,
           characters: data.characters.slice().sort((a, b) => (a.order ?? 50) - (b.order ?? 50)).map((c) => publicCharacter(c, presetErrors, defaultMemoryMode)),
         });
         return;
@@ -709,22 +754,10 @@ export async function apply(ctx, config = {}) {
 
   ctx.effect(() => () => {
     disposed = true;
-    if (healthTimer) { clearTimeout(healthTimer); healthTimer = null; }
     for (const fn of toolDisposers.splice(0)) { try { fn(); } catch {} }
-    // Let an in-flight register/unregister finish first; syncPresets has its
-    // own disposed checks and will unregister anything that arrives late.
-    return (async () => {
-      try { await opChain; } catch {}
-      for (const info of registrations.values()) {
-        try { await info.unregister(); } catch {}
-      }
-      registrations.clear();
-    })();
+    // Let an in-flight save finish its data + bundle write before disposing.
+    return opChain.then(() => undefined, () => undefined);
   });
 
   await enqueue(syncPresets);
-  if (!disposed) {
-    initialized = true;
-    scheduleHealthCheck();
-  }
 }
