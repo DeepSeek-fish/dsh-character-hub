@@ -1,0 +1,34 @@
+name: 问题反馈
+description: 使用角色簿时遇到报错、显示异常或功能不正常
+title: "[问题] "
+body:
+  - type: textarea
+    id: environment
+    attributes:
+      label: 插件与 DSH 版本
+      description: 例如：角色簿 0.2.2 / DSH 0.4.0-rc.1 / Windows 11
+      placeholder: 角色簿版本、DSH 版本、系统版本
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: 发生了什么
+      description: 请写操作步骤、实际看到什么、期望看到什么
+      placeholder: |
+        1. 我做了什么……
+        2. 实际结果……
+        3. 期望结果……
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 报错或截图
+      description: 可粘贴报错文字，或拖入打码后的截图；没有可以留空
+    validations:
+      required: false
+  - type: markdown
+    attributes:
+      value: |
+        **隐私提醒**：请不要贴出角色人设全文、记忆内容、星汐绑定信息、账号或密钥；截图前请打码。

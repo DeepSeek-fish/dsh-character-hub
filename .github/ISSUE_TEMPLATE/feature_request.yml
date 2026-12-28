@@ -1,0 +1,29 @@
+name: 功能建议
+description: 给角色簿提一个新功能或改进想法
+title: "[建议] "
+body:
+  - type: textarea
+    id: scene
+    attributes:
+      label: 使用场景 / 现在哪里不方便
+      description: 你想做什么？现在卡在哪里？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 希望怎么改
+      description: 描述你期望的结果或交互方式即可
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充
+      description: 其他想说明的内容；没有可以留空
+    validations:
+      required: false
+  - type: markdown
+    attributes:
+      value: |
+        **隐私提醒**：请不要贴出角色人设全文、记忆内容、星汐绑定信息、账号或密钥；截图前请打码。

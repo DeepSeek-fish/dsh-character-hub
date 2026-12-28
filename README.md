@@ -133,6 +133,15 @@ node --test tests/core.test.mjs
 
 测试使用临时目录和 mock 上下文，不碰真实角色数据。
 
+## 反馈与建议
+
+遇到问题或想提功能建议，欢迎在 [GitHub Issues](https://github.com/DeepSeek-fish/dsh-character-hub/issues/new/choose) 提交；角色簿设置页底部也有「反馈与建议」入口。
+
+- 问题反馈：写清楚插件版本、DSH 版本、系统版本、操作步骤、预期结果和实际结果；有报错就附上报错文字或截图。
+- 功能建议：说说使用场景、现在哪里不方便、希望怎么改。
+- Issues 是公开可见的：**请勿贴出角色人设全文、记忆内容、星汐绑定信息、账号或密钥**；截图前先打码。
+- 没有 GitHub 账号：可以到 [爱发电](https://ifdian.net/a/DeepDeep) 留言或私信作者。
+
 ## 许可证
 
 [MIT](./LICENSE) © 2026 lead
